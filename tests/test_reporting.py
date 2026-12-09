@@ -1,0 +1,290 @@
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
+from themis import persistence
+from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.persistence import RunPersistence
+from themis.reporting import (
+    BenchmarkReport,
+    export_benchmark_report,
+    generate_stored_run_report,
+)
+from themis.runner import ErrorInformation, ModelMeasurement, TrialRecord
+
+
+def make_benchmark() -> BenchmarkSpec:
+    return BenchmarkSpec.model_validate(
+        {
+            "name": "report-test",
+            "models": ["model-a", "model-b"],
+            "prompt_template": "Classify: {input}",
+            "generation": {
+                "temperature": 0.0,
+                "max_output_tokens": 8,
+                "context_length": 4096,
+            },
+            "execution": {
+                "warmup_runs": 0,
+                "repetitions": 1,
+                "mode": "cold",
+            },
+            "dataset": "/tmp/cases.jsonl",
+            "scorer": "classification",
+        }
+    )
+
+
+def make_cases() -> list[BenchmarkCase]:
+    return [BenchmarkCase(id="case-one", input="First", expected="yes")]
+
+
+def make_measurement(
+    model_name: str,
+    *,
+    client_duration_ns: int,
+    prompt_token_count: int,
+    prompt_duration_ns: int,
+    output_token_count: int,
+    output_duration_ns: int,
+    is_correct: bool,
+) -> ModelMeasurement:
+    return ModelMeasurement(
+        model_name=model_name,
+        case_id="case-one",
+        repetition=1,
+        response_text="yes",
+        is_correct=is_correct,
+        client_duration_ns=client_duration_ns,
+        ollama_duration_ns=client_duration_ns * 10,
+        load_duration_ns=client_duration_ns // 10,
+        prompt_token_count=prompt_token_count,
+        prompt_duration_ns=prompt_duration_ns,
+        output_token_count=output_token_count,
+        output_duration_ns=output_duration_ns,
+        raw_response={"response": "yes"},
+    )
+
+
+def make_record(
+    model_name: str,
+    *,
+    mode: Literal["cold", "warm"] = "cold",
+    measurement: ModelMeasurement | None = None,
+    failed: bool = False,
+) -> TrialRecord:
+    timestamp = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
+    values: dict[str, Any] = {
+        "schema_version": "1.0",
+        "model_name": model_name,
+        "case_id": "case-one",
+        "repetition": 1,
+        "execution_mode": mode,
+        "started_at": timestamp,
+        "finished_at": timestamp,
+        "status": "failed" if failed else "succeeded",
+    }
+    if failed:
+        values["error"] = ErrorInformation(
+            error_type="RuntimeError",
+            message="request failed",
+        )
+    else:
+        values["measurement"] = measurement
+    return TrialRecord.model_validate(values)
+
+
+def make_store(tmp_path: Path, *, run_id: str = "report-run") -> RunPersistence:
+    return RunPersistence.create(
+        tmp_path,
+        make_benchmark(),
+        make_cases(),
+        "0.12.0",
+        run_id=run_id,
+    )
+
+
+def test_report_calculates_statistics_weighted_throughput_and_failures(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    first = make_measurement(
+        "model-a",
+        client_duration_ns=10,
+        prompt_token_count=1,
+        prompt_duration_ns=1_000_000_000,
+        output_token_count=4,
+        output_duration_ns=2_000_000_000,
+        is_correct=True,
+    )
+    second = make_measurement(
+        "model-a",
+        client_duration_ns=20,
+        prompt_token_count=9,
+        prompt_duration_ns=3_000_000_000,
+        output_token_count=6,
+        output_duration_ns=3_000_000_000,
+        is_correct=False,
+    )
+    single = make_measurement(
+        "model-b",
+        client_duration_ns=7,
+        prompt_token_count=0,
+        prompt_duration_ns=0,
+        output_token_count=0,
+        output_duration_ns=0,
+        is_correct=True,
+    )
+    for record in [
+        make_record("model-a", measurement=first),
+        make_record("model-a", measurement=second),
+        make_record("model-a", failed=True),
+        make_record("model-b", measurement=single),
+    ]:
+        store.append_trial(record)
+
+    report = generate_stored_run_report(
+        store.run_directory,
+        generated_at=datetime(2026, 12, 9, 9, 0, tzinfo=UTC),
+    )
+
+    assert [(group.model_name, group.execution_mode) for group in report.groups] == [
+        ("model-a", "cold"),
+        ("model-b", "cold"),
+    ]
+    model_a = report.groups[0]
+    assert model_a.total_trial_count == 3
+    assert model_a.successful_trial_count == 2
+    assert model_a.failed_trial_count == 1
+    assert model_a.classification.correct_count == 1
+    assert model_a.classification.evaluated_count == 2
+    assert model_a.classification.accuracy == 0.5
+    assert model_a.client_duration_ns is not None
+    assert model_a.client_duration_ns.model_dump() == {
+        "sample_count": 2,
+        "mean": 15.0,
+        "median": 15.0,
+        "minimum": 10.0,
+        "maximum": 20.0,
+        "p50": 10.0,
+        "p95": 20.0,
+    }
+    assert model_a.ollama_duration_ns is not None
+    assert model_a.ollama_duration_ns.mean == 150
+    assert model_a.load_duration_ns is not None
+    assert model_a.load_duration_ns.mean == 1.5
+    assert model_a.prompt_tokens_per_second == 2.5
+    assert model_a.output_tokens_per_second == 2.0
+
+    model_b = report.groups[1]
+    assert model_b.client_duration_ns is not None
+    assert model_b.client_duration_ns.sample_count == 1
+    assert model_b.client_duration_ns.mean == 7
+    assert model_b.client_duration_ns.median == 7
+    assert model_b.client_duration_ns.p50 == 7
+    assert model_b.client_duration_ns.p95 == 7
+    assert model_b.prompt_tokens_per_second is None
+    assert model_b.output_tokens_per_second is None
+
+
+def test_report_groups_by_model_and_execution_mode(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    measurement = make_measurement(
+        "model-a",
+        client_duration_ns=10,
+        prompt_token_count=1,
+        prompt_duration_ns=1,
+        output_token_count=1,
+        output_duration_ns=1,
+        is_correct=True,
+    )
+    store.append_trial(make_record("model-a", measurement=measurement))
+    store.append_trial(make_record("model-a", mode="warm", measurement=measurement))
+
+    report = generate_stored_run_report(store.run_directory)
+
+    assert [(group.model_name, group.execution_mode) for group in report.groups] == [
+        ("model-a", "cold"),
+        ("model-b", "cold"),
+        ("model-a", "warm"),
+    ]
+    assert [group.total_trial_count for group in report.groups] == [1, 0, 1]
+    empty_group = report.groups[1]
+    assert empty_group.classification.evaluated_count == 0
+    assert empty_group.classification.accuracy is None
+    assert empty_group.client_duration_ns is None
+
+
+@pytest.mark.parametrize("status", ["running", "completed", "failed"])
+def test_report_supports_all_manifest_states(tmp_path: Path, status: str) -> None:
+    store = make_store(tmp_path, run_id=f"{status}-run")
+    if status == "completed":
+        store.mark_completed()
+    elif status == "failed":
+        store.mark_failed(RuntimeError("benchmark failed"))
+
+    report = generate_stored_run_report(store.run_directory)
+
+    assert report.run_status == status
+    assert not store.result_path.exists()
+    assert all(group.total_trial_count == 0 for group in report.groups)
+
+
+def test_partial_report_uses_records_and_ignores_result_json(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    measurement = make_measurement(
+        "model-a",
+        client_duration_ns=10,
+        prompt_token_count=2,
+        prompt_duration_ns=1_000_000_000,
+        output_token_count=1,
+        output_duration_ns=1_000_000_000,
+        is_correct=True,
+    )
+    store.append_trial(make_record("model-a", measurement=measurement))
+    store.result_path.write_text("not valid JSON", encoding="utf-8")
+
+    report = generate_stored_run_report(store.run_directory)
+
+    assert report.run_status == "running"
+    assert report.groups[0].successful_trial_count == 1
+    assert report.groups[0].classification.accuracy == 1.0
+
+
+def test_stored_report_propagates_malformed_trial_line(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.trials_path.write_text("{\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="line 1"):
+        generate_stored_run_report(store.run_directory)
+
+
+def test_report_export_is_atomic_and_round_trips(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = make_store(tmp_path)
+    report = generate_stored_run_report(
+        store.run_directory,
+        generated_at=datetime(2026, 12, 9, 9, 0, tzinfo=UTC),
+    )
+    replacements: list[Path] = []
+    real_replace = persistence.os.replace
+
+    def record_replace(source: Path, destination: Path) -> None:
+        replacements.append(Path(destination))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(persistence.os, "replace", record_replace)
+
+    output_path = export_benchmark_report(report, store.run_directory)
+    loaded = BenchmarkReport.model_validate_json(
+        output_path.read_text(encoding="utf-8")
+    )
+
+    assert output_path == store.run_directory / "report.json"
+    assert replacements == [output_path]
+    assert loaded == report
+    assert not list(store.run_directory.glob("*.tmp"))

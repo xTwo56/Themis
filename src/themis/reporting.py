@@ -1,0 +1,227 @@
+import math
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from statistics import mean, median
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+
+from themis.config import StrictModel
+from themis.persistence import (
+    RunManifest,
+    atomic_write_text,
+    load_run_manifest,
+    load_trial_records,
+)
+from themis.runner import ModelMeasurement, TrialRecord
+
+
+class DistributionStatistics(StrictModel):
+    sample_count: int = Field(ge=1)
+    mean: float
+    median: float
+    minimum: float
+    maximum: float
+    p50: float
+    p95: float
+
+
+class ClassificationStatistics(StrictModel):
+    correct_count: int = Field(ge=0)
+    evaluated_count: int = Field(ge=0)
+    accuracy: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def values_are_consistent(self) -> "ClassificationStatistics":
+        if self.correct_count > self.evaluated_count:
+            raise ValueError("correct count cannot exceed evaluated count")
+        expected_accuracy = (
+            self.correct_count / self.evaluated_count if self.evaluated_count else None
+        )
+        if self.accuracy != expected_accuracy:
+            raise ValueError("classification accuracy is inconsistent with counts")
+        return self
+
+
+class ModelModeReport(StrictModel):
+    model_name: str = Field(min_length=1)
+    execution_mode: Literal["cold", "warm"]
+    total_trial_count: int = Field(ge=0)
+    successful_trial_count: int = Field(ge=0)
+    failed_trial_count: int = Field(ge=0)
+    classification: ClassificationStatistics
+    client_duration_ns: DistributionStatistics | None
+    ollama_duration_ns: DistributionStatistics | None
+    load_duration_ns: DistributionStatistics | None
+    prompt_duration_ns: DistributionStatistics | None
+    output_duration_ns: DistributionStatistics | None
+    prompt_tokens_per_second: float | None = Field(default=None, ge=0.0)
+    output_tokens_per_second: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def trial_counts_are_consistent(self) -> "ModelModeReport":
+        if self.total_trial_count != (
+            self.successful_trial_count + self.failed_trial_count
+        ):
+            raise ValueError("total trial count must equal successful plus failed")
+        if self.classification.evaluated_count != self.successful_trial_count:
+            raise ValueError("every successful classification trial must be evaluated")
+        return self
+
+
+class BenchmarkReport(StrictModel):
+    schema_version: Literal["1.0"]
+    run_id: str = Field(min_length=1)
+    run_status: Literal["running", "completed", "failed"]
+    benchmark_name: str = Field(min_length=1)
+    generated_at: datetime
+    groups: list[ModelModeReport]
+
+    @field_validator("generated_at")
+    @classmethod
+    def generated_at_is_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError("report timestamp must be timezone-aware UTC")
+        return value
+
+
+def _nearest_rank(values: list[int], percentile: float) -> float:
+    ordered = sorted(values)
+    rank = max(1, math.ceil(percentile * len(ordered)))
+    return float(ordered[rank - 1])
+
+
+def _distribution(values: list[int]) -> DistributionStatistics | None:
+    if not values:
+        return None
+    return DistributionStatistics(
+        sample_count=len(values),
+        mean=mean(values),
+        median=median(values),
+        minimum=min(values),
+        maximum=max(values),
+        p50=_nearest_rank(values, 0.50),
+        p95=_nearest_rank(values, 0.95),
+    )
+
+
+def _weighted_throughput(
+    measurements: list[ModelMeasurement],
+    token_field: Literal["prompt_token_count", "output_token_count"],
+    duration_field: Literal["prompt_duration_ns", "output_duration_ns"],
+) -> float | None:
+    valid = [
+        measurement
+        for measurement in measurements
+        if getattr(measurement, duration_field) > 0
+    ]
+    if not valid:
+        return None
+    total_tokens = sum(getattr(measurement, token_field) for measurement in valid)
+    total_duration_ns = sum(
+        getattr(measurement, duration_field) for measurement in valid
+    )
+    return total_tokens / (total_duration_ns / 1_000_000_000)
+
+
+def _group_report(
+    model_name: str,
+    execution_mode: Literal["cold", "warm"],
+    records: list[TrialRecord],
+) -> ModelModeReport:
+    successful_records = [record for record in records if record.status == "succeeded"]
+    measurements = [
+        record.measurement
+        for record in successful_records
+        if record.measurement is not None
+    ]
+    correct_count = sum(measurement.is_correct for measurement in measurements)
+    evaluated_count = len(measurements)
+    return ModelModeReport(
+        model_name=model_name,
+        execution_mode=execution_mode,
+        total_trial_count=len(records),
+        successful_trial_count=len(successful_records),
+        failed_trial_count=sum(record.status == "failed" for record in records),
+        classification=ClassificationStatistics(
+            correct_count=correct_count,
+            evaluated_count=evaluated_count,
+            accuracy=(correct_count / evaluated_count if evaluated_count else None),
+        ),
+        client_duration_ns=_distribution(
+            [measurement.client_duration_ns for measurement in measurements]
+        ),
+        ollama_duration_ns=_distribution(
+            [measurement.ollama_duration_ns for measurement in measurements]
+        ),
+        load_duration_ns=_distribution(
+            [measurement.load_duration_ns for measurement in measurements]
+        ),
+        prompt_duration_ns=_distribution(
+            [measurement.prompt_duration_ns for measurement in measurements]
+        ),
+        output_duration_ns=_distribution(
+            [measurement.output_duration_ns for measurement in measurements]
+        ),
+        prompt_tokens_per_second=_weighted_throughput(
+            measurements,
+            "prompt_token_count",
+            "prompt_duration_ns",
+        ),
+        output_tokens_per_second=_weighted_throughput(
+            measurements,
+            "output_token_count",
+            "output_duration_ns",
+        ),
+    )
+
+
+def build_benchmark_report(
+    manifest: RunManifest,
+    records: list[TrialRecord],
+    *,
+    generated_at: datetime | None = None,
+) -> BenchmarkReport:
+    grouped: dict[tuple[str, str], list[TrialRecord]] = defaultdict(list)
+    configured_mode = manifest.benchmark_spec.execution.mode
+    for model_name in manifest.benchmark_spec.models:
+        grouped[(model_name, configured_mode)]
+    for record in records:
+        grouped[(record.model_name, record.execution_mode)].append(record)
+
+    groups = [
+        _group_report(model_name, execution_mode, group_records)
+        for (model_name, execution_mode), group_records in grouped.items()
+    ]
+    return BenchmarkReport(
+        schema_version="1.0",
+        run_id=manifest.run_id,
+        run_status=manifest.status,
+        benchmark_name=manifest.benchmark_spec.name,
+        generated_at=generated_at or datetime.now(UTC),
+        groups=groups,
+    )
+
+
+def generate_stored_run_report(
+    run_directory: Path,
+    *,
+    generated_at: datetime | None = None,
+) -> BenchmarkReport:
+    manifest = load_run_manifest(run_directory / "manifest.json")
+    records = load_trial_records(run_directory / "trials.jsonl")
+    return build_benchmark_report(
+        manifest,
+        records,
+        generated_at=generated_at,
+    )
+
+
+def export_benchmark_report(
+    report: BenchmarkReport,
+    run_directory: Path,
+) -> Path:
+    output_path = run_directory / "report.json"
+    atomic_write_text(output_path, report.model_dump_json(indent=2))
+    return output_path

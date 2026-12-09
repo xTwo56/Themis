@@ -71,7 +71,7 @@ def generate_run_id(now: datetime | None = None) -> str:
     return f"{timestamp.astimezone(UTC):%Y%m%dT%H%M%S%fZ}-{secrets.token_hex(6)}"
 
 
-def _atomic_write_text(path: Path, contents: str) -> None:
+def atomic_write_text(path: Path, contents: str) -> None:
     descriptor, temporary_name = tempfile.mkstemp(
         dir=path.parent,
         prefix=f".{path.name}.",
@@ -152,7 +152,7 @@ class RunPersistence:
         return persistence
 
     def _write_manifest(self, manifest: RunManifest) -> None:
-        _atomic_write_text(self.manifest_path, manifest.model_dump_json(indent=2))
+        atomic_write_text(self.manifest_path, manifest.model_dump_json(indent=2))
         self.manifest = manifest
 
     def append_trial(self, record: TrialRecord) -> None:
@@ -167,7 +167,7 @@ class RunPersistence:
             os.close(descriptor)
 
     def write_result(self, result: BenchmarkResult) -> None:
-        _atomic_write_text(self.result_path, result.model_dump_json(indent=2))
+        atomic_write_text(self.result_path, result.model_dump_json(indent=2))
 
     def mark_completed(self, finished_at: datetime | None = None) -> None:
         manifest = RunManifest.model_validate(
