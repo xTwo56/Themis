@@ -52,6 +52,7 @@ class ModelModeReport(StrictModel):
     failed_trial_count: int = Field(ge=0)
     classification: ClassificationStatistics
     client_duration_ns: DistributionStatistics | None
+    ttft_ns: DistributionStatistics | None = None
     ollama_duration_ns: DistributionStatistics | None
     load_duration_ns: DistributionStatistics | None
     prompt_duration_ns: DistributionStatistics | None
@@ -151,6 +152,13 @@ def _group_report(
         ),
         client_duration_ns=_distribution(
             [measurement.client_duration_ns for measurement in measurements]
+        ),
+        ttft_ns=_distribution(
+            [
+                measurement.ttft_ns
+                for measurement in measurements
+                if measurement.ttft_ns is not None
+            ]
         ),
         ollama_duration_ns=_distribution(
             [measurement.ollama_duration_ns for measurement in measurements]
@@ -257,6 +265,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         )
         client = group.client_duration_ns
         ollama = group.ollama_duration_ns
+        ttft = group.ttft_ns
         lines.extend(
             [
                 "",
@@ -281,6 +290,11 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     "  Ollama duration: "
                     f"median {_format_duration(ollama.median if ollama else None)}, "
                     f"p95 {_format_duration(ollama.p95 if ollama else None)}"
+                ),
+                (
+                    "  TTFT: "
+                    f"median {_format_duration(ttft.median if ttft else None)}, "
+                    f"p95 {_format_duration(ttft.p95 if ttft else None)}"
                 ),
                 (
                     "  weighted throughput: "

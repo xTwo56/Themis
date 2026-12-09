@@ -1,3 +1,4 @@
+import json
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -29,6 +30,7 @@ class ModelMeasurement(StrictModel):
     is_correct: bool
 
     client_duration_ns: int = Field(gt=0)
+    ttft_ns: int | None = Field(default=None, gt=0)
     ollama_duration_ns: int = Field(gt=0)
     load_duration_ns: int = Field(ge=0)
 
@@ -115,6 +117,7 @@ class ModelPerformanceSummary(StrictModel):
     model_name: str = Field(min_length=1)
     measured_run_count: int = Field(ge=0)
     client_duration_ns: MetricStatistics
+    ttft_ns: MetricStatistics | None = None
     ollama_duration_ns: MetricStatistics
     load_duration_ns: MetricStatistics
     prompt_tokens_per_second: MetricStatistics | None
@@ -152,6 +155,8 @@ class Response(Protocol):
 
     def json(self) -> Any: ...
 
+    def iter_lines(self) -> Any: ...
+
 
 class HttpClient(Protocol):
     def post(
@@ -161,6 +166,15 @@ class HttpClient(Protocol):
         json: dict[str, Any],
         timeout: float,
     ) -> Response: ...
+
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout: float,
+    ) -> Any: ...
 
 
 def create_ollama_client(benchmark: BenchmarkSpec) -> httpx.Client:
@@ -190,7 +204,7 @@ def _inference_request_body(
     return {
         "model": model_name,
         "prompt": benchmark.prompt_template.format(input=case.input),
-        "stream": False,
+        "stream": benchmark.response_mode == "streaming",
         "keep_alive": keep_alive,
         "options": {
             "temperature": benchmark.generation.temperature,
@@ -206,9 +220,13 @@ def _warm_up_model(
     case: BenchmarkCase,
     model_name: str,
 ) -> None:
+    request_body = _inference_request_body(benchmark, case, model_name)
+    if benchmark.response_mode == "streaming":
+        _request_streaming_model(client, benchmark, request_body, measure=False)
+        return
     response = client.post(
         benchmark.ollama_generate_url,
-        json=_inference_request_body(benchmark, case, model_name),
+        json=request_body,
         timeout=benchmark.request_timeout_seconds,
     )
     response.raise_for_status()
@@ -219,8 +237,11 @@ def _request_model(
     benchmark: BenchmarkSpec,
     case: BenchmarkCase,
     model_name: str,
-) -> tuple[dict[str, Any], int]:
+) -> tuple[dict[str, Any], int, int | None]:
     request_body = _inference_request_body(benchmark, case, model_name)
+    if benchmark.response_mode == "streaming":
+        return _request_streaming_model(client, benchmark, request_body)
+
     started_ns = time.perf_counter_ns()
     response = client.post(
         benchmark.ollama_generate_url,
@@ -229,7 +250,61 @@ def _request_model(
     )
     client_duration_ns = max(1, time.perf_counter_ns() - started_ns)
     response.raise_for_status()
-    return response.json(), client_duration_ns
+    return response.json(), client_duration_ns, None
+
+
+def _request_streaming_model(
+    client: HttpClient,
+    benchmark: BenchmarkSpec,
+    request_body: dict[str, Any],
+    *,
+    measure: bool = True,
+) -> tuple[dict[str, Any], int, int | None]:
+    started_ns = time.perf_counter_ns() if measure else None
+    chunks: list[dict[str, Any]] = []
+    response_parts: list[str] = []
+    ttft_ns: int | None = None
+    final_chunk: dict[str, Any] | None = None
+
+    with client.stream(
+        "POST",
+        benchmark.ollama_generate_url,
+        json=request_body,
+        timeout=benchmark.request_timeout_seconds,
+    ) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if not line:
+                continue
+            chunk = json.loads(line)
+            if not isinstance(chunk, dict):
+                raise TypeError("Ollama stream chunk must be a JSON object")
+            chunks.append(chunk)
+            if "error" in chunk:
+                raise RuntimeError(f"Ollama streaming error: {chunk['error']}")
+            output = chunk.get("response", "")
+            if not isinstance(output, str):
+                raise TypeError("Ollama stream response chunk must be a string")
+            if output:
+                if ttft_ns is None and started_ns is not None:
+                    ttft_ns = max(1, time.perf_counter_ns() - started_ns)
+                response_parts.append(output)
+            if chunk.get("done") is True:
+                final_chunk = chunk
+                break
+
+    client_duration_ns = (
+        max(1, time.perf_counter_ns() - started_ns) if started_ns is not None else 1
+    )
+    if final_chunk is None:
+        raise ValueError("Ollama stream ended without a final done chunk")
+
+    result = {
+        **final_chunk,
+        "response": "".join(response_parts),
+        "stream_chunks": chunks,
+    }
+    return result, client_duration_ns, ttft_ns
 
 
 def run_model(
@@ -242,7 +317,9 @@ def run_model(
 ) -> ModelMeasurement:
     started_at = datetime.now(UTC)
     try:
-        result, client_duration_ns = _request_model(client, benchmark, case, model_name)
+        result, client_duration_ns, ttft_ns = _request_model(
+            client, benchmark, case, model_name
+        )
         response_text = result["response"]
         measurement = ModelMeasurement(
             model_name=model_name,
@@ -251,6 +328,7 @@ def run_model(
             response_text=response_text,
             is_correct=score_classification_response(response_text, case.expected),
             client_duration_ns=client_duration_ns,
+            ttft_ns=ttft_ns,
             ollama_duration_ns=result["total_duration"],
             load_duration_ns=result["load_duration"],
             prompt_token_count=result["prompt_eval_count"],
@@ -427,6 +505,9 @@ def aggregate_performance(
                 measured_run_count=len(model_measurements),
                 client_duration_ns=_metric_statistics(
                     [item.client_duration_ns for item in model_measurements]
+                ),
+                ttft_ns=_optional_metric_statistics(
+                    [item.ttft_ns for item in model_measurements]
                 ),
                 ollama_duration_ns=_metric_statistics(
                     [item.ollama_duration_ns for item in model_measurements]

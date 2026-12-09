@@ -80,6 +80,7 @@ scorer: classification
     assert benchmark.execution.mode == "warm"
     assert str(benchmark.ollama_base_url) == "http://127.0.0.1:11434/"
     assert benchmark.request_timeout_seconds == 60.0
+    assert benchmark.response_mode == "buffered"
 
 
 def test_benchmark_spec_accepts_execution_configuration() -> None:
@@ -88,6 +89,24 @@ def test_benchmark_spec_accepts_execution_configuration() -> None:
     assert benchmark.execution.mode == "cold"
     assert str(benchmark.ollama_base_url) == "http://localhost:11434/"
     assert benchmark.request_timeout_seconds == 12.5
+
+
+@pytest.mark.parametrize("response_mode", ["buffered", "streaming"])
+def test_benchmark_spec_accepts_response_modes(response_mode: str) -> None:
+    document = valid_benchmark_document()
+    document["response_mode"] = response_mode
+
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    assert benchmark.response_mode == response_mode
+
+
+def test_benchmark_spec_rejects_unsupported_response_mode() -> None:
+    document = valid_benchmark_document()
+    document["response_mode"] = "events"
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
 
 
 @pytest.mark.parametrize(

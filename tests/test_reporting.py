@@ -50,6 +50,7 @@ def make_measurement(
     output_token_count: int,
     output_duration_ns: int,
     is_correct: bool,
+    ttft_ns: int | None = None,
 ) -> ModelMeasurement:
     return ModelMeasurement(
         model_name=model_name,
@@ -58,6 +59,7 @@ def make_measurement(
         response_text="yes",
         is_correct=is_correct,
         client_duration_ns=client_duration_ns,
+        ttft_ns=ttft_ns,
         ollama_duration_ns=client_duration_ns * 10,
         load_duration_ns=client_duration_ns // 10,
         prompt_token_count=prompt_token_count,
@@ -118,6 +120,7 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
         output_token_count=4,
         output_duration_ns=2_000_000_000,
         is_correct=True,
+        ttft_ns=4,
     )
     second = make_measurement(
         "model-a",
@@ -127,6 +130,7 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
         output_token_count=6,
         output_duration_ns=3_000_000_000,
         is_correct=False,
+        ttft_ns=8,
     )
     single = make_measurement(
         "model-b",
@@ -171,6 +175,16 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
         "p50": 10.0,
         "p95": 20.0,
     }
+    assert model_a.ttft_ns is not None
+    assert model_a.ttft_ns.model_dump() == {
+        "sample_count": 2,
+        "mean": 6.0,
+        "median": 6.0,
+        "minimum": 4.0,
+        "maximum": 8.0,
+        "p50": 4.0,
+        "p95": 8.0,
+    }
     assert model_a.ollama_duration_ns is not None
     assert model_a.ollama_duration_ns.mean == 150
     assert model_a.load_duration_ns is not None
@@ -187,6 +201,7 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_b.client_duration_ns.p95 == 7
     assert model_b.prompt_tokens_per_second is None
     assert model_b.output_tokens_per_second is None
+    assert model_b.ttft_ns is None
 
 
 def test_report_groups_by_model_and_execution_mode(tmp_path: Path) -> None:

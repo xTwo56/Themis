@@ -26,6 +26,14 @@ def print_measurement(measurement: ModelMeasurement) -> None:
     print(f"response: {measurement.response_text.strip()}")
     print(f"correct: {measurement.is_correct}")
     print(f"client duration: {measurement.client_duration_ns / 1e9:.3f} s")
+    print(
+        "TTFT: "
+        + (
+            "n/a"
+            if measurement.ttft_ns is None
+            else f"{measurement.ttft_ns / 1e9:.3f} s"
+        )
+    )
     print(f"Ollama duration: {measurement.ollama_duration_ns / 1e9:.3f} s")
     print(f"load duration: {measurement.load_duration_ns / 1e9:.3f} s")
     print(f"prompt speed: {format_rate(measurement.prompt_tokens_per_second)}")
@@ -51,10 +59,17 @@ def format_rate_statistics(statistics: MetricStatistics | None) -> str:
     )
 
 
+def format_optional_duration_statistics(statistics: MetricStatistics | None) -> str:
+    if statistics is None:
+        return "n/a"
+    return format_duration_statistics(statistics)
+
+
 def print_performance_summary(summary: ModelPerformanceSummary) -> None:
     print(f"\nmodel: {summary.model_name}")
     print(f"measured runs: {summary.measured_run_count}")
     print(f"client duration: {format_duration_statistics(summary.client_duration_ns)}")
+    print(f"TTFT: {format_optional_duration_statistics(summary.ttft_ns)}")
     print(f"Ollama duration: {format_duration_statistics(summary.ollama_duration_ns)}")
     print(f"load duration: {format_duration_statistics(summary.load_duration_ns)}")
     print(f"prompt speed: {format_rate_statistics(summary.prompt_tokens_per_second)}")

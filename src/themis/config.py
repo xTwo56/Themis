@@ -50,6 +50,7 @@ class BenchmarkSpec(StrictModel):
     execution: ExecutionConfig
     dataset: str = Field(min_length=1)
     scorer: Literal["classification"]
+    response_mode: Literal["buffered", "streaming"] = "buffered"
     ollama_base_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
     request_timeout_seconds: float = Field(default=60.0, gt=0.0)
 

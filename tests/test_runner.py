@@ -78,6 +78,7 @@ def make_benchmark(
     mode: str = "warm",
     warmup_runs: int | None = None,
     models: list[str] | None = None,
+    response_mode: str = "buffered",
 ) -> BenchmarkSpec:
     if warmup_runs is None:
         warmup_runs = 1 if mode == "warm" else 0
@@ -100,6 +101,7 @@ def make_benchmark(
             "scorer": "classification",
             "ollama_base_url": base_url,
             "request_timeout_seconds": timeout,
+            "response_mode": response_mode,
         }
     )
 
@@ -115,6 +117,7 @@ def make_measurement(
     prompt_duration_ns: int = 10,
     output_token_count: int = 2,
     output_duration_ns: int = 5,
+    ttft_ns: int | None = None,
 ) -> ModelMeasurement:
     raw_response = make_raw_response("positive")
     return ModelMeasurement(
@@ -124,6 +127,7 @@ def make_measurement(
         response_text="positive",
         is_correct=is_correct,
         client_duration_ns=client_duration_ns,
+        ttft_ns=ttft_ns,
         ollama_duration_ns=ollama_duration_ns,
         load_duration_ns=load_duration_ns,
         prompt_token_count=prompt_token_count,
@@ -148,6 +152,7 @@ def test_run_model_propagates_case_id_and_correctness() -> None:
     assert measurement.is_correct is True
     assert measurement.response_text == " Positive\n"
     assert measurement.repetition == 2
+    assert measurement.ttft_ns is None
     assert measurement.raw_response["response"] == " Positive\n"
     assert client.requests == [
         {
@@ -419,6 +424,7 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
             prompt_duration_ns=1_000_000_000,
             output_token_count=2,
             output_duration_ns=1_000_000_000,
+            ttft_ns=5,
         ),
         make_measurement(
             "model-a",
@@ -430,6 +436,7 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
             prompt_duration_ns=1_000_000_000,
             output_token_count=4,
             output_duration_ns=1_000_000_000,
+            ttft_ns=None,
         ),
         make_measurement(
             "model-a",
@@ -441,6 +448,7 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
             prompt_duration_ns=1_000_000_000,
             output_token_count=9,
             output_duration_ns=1_000_000_000,
+            ttft_ns=15,
         ),
     ]
 
@@ -453,6 +461,9 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
     assert summary.ollama_duration_ns.median == 200
     assert summary.load_duration_ns.mean == 3
     assert summary.load_duration_ns.median == 2
+    assert summary.ttft_ns is not None
+    assert summary.ttft_ns.mean == 10
+    assert summary.ttft_ns.median == 10
     assert summary.prompt_tokens_per_second is not None
     assert summary.prompt_tokens_per_second.mean == 4
     assert summary.prompt_tokens_per_second.median == 3
@@ -542,6 +553,7 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
         prompt_duration_ns=654_321_098,
         output_token_count=45,
         output_duration_ns=543_210_987,
+        ttft_ns=123_456_789,
     )
     measurement.raw_response["nested"] = {"raw": [1, "two", True]}
     benchmark = make_benchmark(
@@ -549,6 +561,7 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
         base_url="http://ollama.example:11434/",
         timeout=45.5,
         mode="cold",
+        response_mode="streaming",
     )
     cases = [
         BenchmarkCase(
@@ -586,8 +599,10 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
         "http://ollama.example:11434/"
     )
     assert loaded.benchmark_spec.request_timeout_seconds == 45.5
+    assert loaded.benchmark_spec.response_mode == "streaming"
     assert loaded.cases == cases
     assert loaded.measurements[0].client_duration_ns == 987_654_321
+    assert loaded.measurements[0].ttft_ns == 123_456_789
     assert loaded.measurements[0].ollama_duration_ns == 876_543_210
     assert loaded.measurements[0].prompt_token_count == 123
     assert loaded.measurements[0].response_text == "positive"
