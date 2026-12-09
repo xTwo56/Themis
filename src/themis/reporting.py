@@ -225,3 +225,68 @@ def export_benchmark_report(
     output_path = run_directory / "report.json"
     atomic_write_text(output_path, report.model_dump_json(indent=2))
     return output_path
+
+
+def _format_duration(value_ns: float | None) -> str:
+    if value_ns is None:
+        return "n/a"
+    return f"{value_ns / 1_000_000:.2f} ms"
+
+
+def _format_rate(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2f} tok/s"
+
+
+def render_benchmark_report(report: BenchmarkReport) -> str:
+    """Render a concise, human-readable comparison of a stored benchmark run."""
+    lines = [
+        f"Benchmark: {report.benchmark_name}",
+        f"Run: {report.run_id} ({report.run_status})",
+    ]
+    if not report.groups:
+        lines.append("No configured model groups.")
+        return "\n".join(lines)
+
+    for group in report.groups:
+        accuracy = (
+            "n/a"
+            if group.classification.accuracy is None
+            else f"{group.classification.accuracy:.1%}"
+        )
+        client = group.client_duration_ns
+        ollama = group.ollama_duration_ns
+        lines.extend(
+            [
+                "",
+                f"{group.model_name} [{group.execution_mode}]",
+                (
+                    "  trials: "
+                    f"{group.total_trial_count} total, "
+                    f"{group.successful_trial_count} succeeded, "
+                    f"{group.failed_trial_count} failed"
+                ),
+                (
+                    "  accuracy: "
+                    f"{group.classification.correct_count}/"
+                    f"{group.classification.evaluated_count} ({accuracy})"
+                ),
+                (
+                    "  client latency: "
+                    f"median {_format_duration(client.median if client else None)}, "
+                    f"p95 {_format_duration(client.p95 if client else None)}"
+                ),
+                (
+                    "  Ollama duration: "
+                    f"median {_format_duration(ollama.median if ollama else None)}, "
+                    f"p95 {_format_duration(ollama.p95 if ollama else None)}"
+                ),
+                (
+                    "  weighted throughput: "
+                    f"prompt {_format_rate(group.prompt_tokens_per_second)}, "
+                    f"output {_format_rate(group.output_tokens_per_second)}"
+                ),
+            ]
+        )
+    return "\n".join(lines)
