@@ -1,80 +1,190 @@
-# Themis
+<h1 align="center">Themis</h1>
 
-Themis runs deterministic classification benchmarks against local Ollama models,
-persists each measured trial as it completes, and produces reproducible quality and
-performance reports.
+Themis is a local LLM benchmarking tool for comparing Ollama models under reproducible workloads. It runs validated datasets in deterministic order, measures inference performance and classification accuracy, and stores every trial for offline reporting.
+
+## Contents
+
+- [Features](#features)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Benchmark configuration](#benchmark-configuration)
+- [Dataset format](#dataset-format)
+- [Execution modes](#execution-modes)
+- [Metrics](#metrics)
+- [Result files](#result-files)
+- [Development](#development)
+- [Current scope](#current-scope)
+
+## Features
+
+- Validated YAML benchmark specifications and JSONL datasets
+- Sequential multi-model execution with controlled cold and warm runs
+- Buffered and streaming inference with time-to-first-token measurement
+- Latency, model-load time, token throughput, and exact-match accuracy
+- Durable per-trial storage and reports for completed or interrupted runs
+- `themis run` and `themis report` commands
+
+## Prerequisites
+
+- Python 3.12 or newer
+- [uv](https://docs.astral.sh/uv/)
+- [Ollama](https://ollama.com/) running locally or at a configured URL
+- At least two Ollama models referenced by the benchmark
+
+A GPU is optional. Ollama can run models on supported CPUs or accelerators.
 
 ## Installation
 
-The project uses Python 3.12 and [uv](https://docs.astral.sh/uv/):
-
-```console
-uv sync
-uv run themis --help
+```bash
+git clone https://github.com/xTwo56/Themis.git
+cd Themis
+uv sync --frozen
 ```
 
-Ollama must be installed and serving the models named by the benchmark when using
-`themis run`. Reporting an existing run is fully offline.
+Start Ollama and download the example models:
+
+```bash
+ollama serve
+ollama pull qwen2.5:0.5b
+ollama pull llama3.2:1b
+```
+
+Verify the CLI:
+
+```bash
+uv run --frozen themis --help
+```
+
+## Usage
+
+Run the included benchmark:
+
+```bash
+uv run --frozen themis run bench/sentiment.yaml --output results
+```
+
+The command prints the generated run directory. Regenerate its report without contacting Ollama:
+
+```bash
+uv run --frozen themis report results/<run-id>
+```
+
+The CLI can also be invoked with:
+
+```bash
+uv run --frozen python -m themis
+```
 
 ## Benchmark configuration
 
 ```yaml
-name: sentiment-v1
+name: sentiment-classification-v1
 ollama_base_url: http://127.0.0.1:11434
 request_timeout_seconds: 60
-models: [qwen2.5:0.5b, llama3.2:1b]
-prompt_template: "Classify as positive or negative: {input}"
+response_mode: buffered
+
+models:
+  - qwen2.5:0.5b
+  - llama3.2:1b
+
+prompt_template: |
+  Classify the sentiment as positive, negative, or neutral.
+  Return only the label.
+  Text: {input}
+
 generation:
   temperature: 0
   max_output_tokens: 8
   context_length: 4096
+
 execution:
   mode: warm
   warmup_runs: 1
   repetitions: 3
+
 dataset: ../datasets/sentiment.jsonl
 scorer: classification
 ```
 
-The dataset is JSON Lines with strict `id`, `input`, and `expected` fields. Relative
-dataset paths are resolved from the benchmark YAML. The prompt must contain exactly
-one `{input}` field. Model order, dataset order, and repetition order are preserved.
+Important fields:
 
-In `cold` mode, `warmup_runs` must be zero. The model is unloaded before each
-measured request, and that request uses `keep_alive: 0`, so model loading is measured.
-In `warm` mode, at least one warm-up is required. The model is unloaded first,
-warmed with the first case, retained for all measured requests, then unloaded.
-Warm-ups and lifecycle calls are never trial records.
+| Field | Description |
+| --- | --- |
+| `models` | Unique Ollama model names in execution order; at least two are required. |
+| `prompt_template` | Prompt containing exactly one `{input}` field. |
+| `dataset` | JSONL dataset path, resolved relative to the benchmark file. |
+| `execution.mode` | `cold` or `warm`. |
+| `execution.warmup_runs` | Must be `0` for cold runs and at least `1` for warm runs. |
+| `execution.repetitions` | Number of measured runs for every case and model. |
+| `response_mode` | `buffered` or `streaming`. |
+| `ollama_base_url` | Ollama server base URL. |
+| `request_timeout_seconds` | Positive timeout applied to Ollama requests. |
 
-## Commands
+Unknown fields and invalid combinations are rejected before execution.
 
-Run a benchmark and print its newly created run directory:
+## Dataset format
 
-```console
-uv run themis run bench/sentiment.yaml --output results
+Datasets use one JSON object per line:
+
+```jsonl
+{"id":"sentiment-001","input":"The service was excellent.","expected":"positive"}
+{"id":"sentiment-002","input":"Nothing stood out.","expected":"neutral"}
+{"id":"sentiment-003","input":"It broke immediately.","expected":"negative"}
 ```
 
-Regenerate `report.json` and display its comparison without contacting Ollama:
+Each case requires a unique, non-empty `id`, `input`, and `expected` value. Classification uses case-insensitive exact matching after trimming whitespace.
 
-```console
-uv run themis report results/<run-id>
+## Execution modes
+
+Themis executes models, cases, and repetitions sequentially in their declared order.
+
+- **Cold:** unloads the model between measured requests so model loading is included in every run. Cold mode requires zero warm-ups.
+- **Warm:** unloads the model once, performs unmeasured warm-ups, keeps it resident during measured requests, and unloads it afterward.
+- **Buffered:** receives one complete Ollama response.
+- **Streaming:** consumes NDJSON chunks and measures TTFT at the first non-empty output chunk.
+
+Warm-ups, lifecycle requests, scoring, persistence, and aggregation are excluded from measured client latency.
+
+## Metrics
+
+| Metric | Meaning |
+| --- | --- |
+| Client latency | Complete measured request and response time. |
+| TTFT | Time from request start to the first non-empty streamed output chunk. |
+| Load duration | Model-loading time reported by Ollama. |
+| Prompt throughput | Prompt tokens divided by prompt-evaluation time. |
+| Output throughput | Generated tokens divided by generation time. |
+| Accuracy | Correct exact-match responses divided by evaluated responses. |
+
+Reports include trial counts, mean, median, minimum, maximum, p50, p95, token-weighted throughput, and classification accuracy.
+
+## Result files
+
+```text
+results/<run-id>/
+├── manifest.json
+├── trials.jsonl
+├── result.json
+└── report.json
 ```
 
-`python -m themis` supports the same commands. Invalid configuration, Ollama
-connection errors, execution failures, and malformed stored data produce a message
-on standard error and a nonzero exit code.
+- `manifest.json` records configuration, environment details, timestamps, and run state.
+- `trials.jsonl` stores each measured success or failure immediately.
+- `result.json` contains the complete successful run and its summaries.
+- `report.json` is regenerated from the manifest and trial records without Ollama.
 
-## Metrics and result files
+Completed trials remain available if a later trial fails or the run is interrupted. Interrupted runs cannot currently be resumed.
 
-Each run directory contains:
+## Development
 
-- `manifest.json`: configuration, dataset, environment, Ollama version, and run state;
-- `trials.jsonl`: one synchronized record per measured success or failure;
-- `result.json`: raw measurements and existing quality/performance summaries after a
-  successful run;
-- `report.json`: report regenerated from only the manifest and trial records.
+```bash
+uv lock --check
+uv run --frozen pytest
+uv run --frozen ruff check src tests trials
+uv run --frozen ruff format --check src tests trials
+```
 
-Reports group by model and execution mode. They include trial counts, exact-match
-classification accuracy, and latency/duration sample count, mean, median, range,
-p50, and nearest-rank p95. Prompt and output throughput are token-weighted as total
-tokens divided by total valid duration; unavailable values remain undefined.
+## Current scope
+
+Themis currently supports Ollama, sequential execution, and exact-match classification. It does not yet provide concurrent load testing, automatic retries, run resumption, additional scoring methods, or other inference backends.
