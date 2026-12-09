@@ -1,5 +1,6 @@
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -49,6 +50,51 @@ class ModelMeasurement(StrictModel):
         if self.output_duration_ns == 0:
             return None
         return self.output_token_count / (self.output_duration_ns / 1_000_000_000)
+
+
+class ErrorInformation(StrictModel):
+    error_type: str = Field(min_length=1)
+    message: str
+
+
+class TrialRecord(StrictModel):
+    schema_version: Literal["1.0"]
+    model_name: str = Field(min_length=1)
+    case_id: str = Field(min_length=1)
+    repetition: int = Field(ge=1)
+    execution_mode: Literal["cold", "warm"]
+    started_at: datetime
+    finished_at: datetime
+    status: Literal["succeeded", "failed"]
+    measurement: ModelMeasurement | None = None
+    error: ErrorInformation | None = None
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def timestamps_are_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError("trial timestamps must be timezone-aware UTC")
+        return value
+
+    @model_validator(mode="after")
+    def outcome_is_consistent(self) -> "TrialRecord":
+        if self.finished_at < self.started_at:
+            raise ValueError("trial finish timestamp cannot precede start timestamp")
+        if self.status == "succeeded":
+            if self.measurement is None or self.error is not None:
+                raise ValueError("successful trial requires a measurement and no error")
+            if (
+                self.measurement.model_name != self.model_name
+                or self.measurement.case_id != self.case_id
+                or self.measurement.repetition != self.repetition
+            ):
+                raise ValueError("trial identity must match its measurement")
+        elif self.error is None or self.measurement is not None:
+            raise ValueError("failed trial requires an error and no measurement")
+        return self
+
+
+TrialRecorder = Callable[[TrialRecord], None]
 
 
 # correctness
@@ -192,25 +238,63 @@ def run_model(
     case: BenchmarkCase,
     model_name: str,
     repetition: int,
+    record_trial: TrialRecorder | None = None,
 ) -> ModelMeasurement:
-    result, client_duration_ns = _request_model(client, benchmark, case, model_name)
-    response_text = result["response"]
+    started_at = datetime.now(UTC)
+    try:
+        result, client_duration_ns = _request_model(client, benchmark, case, model_name)
+        response_text = result["response"]
+        measurement = ModelMeasurement(
+            model_name=model_name,
+            case_id=case.id,
+            repetition=repetition,
+            response_text=response_text,
+            is_correct=score_classification_response(response_text, case.expected),
+            client_duration_ns=client_duration_ns,
+            ollama_duration_ns=result["total_duration"],
+            load_duration_ns=result["load_duration"],
+            prompt_token_count=result["prompt_eval_count"],
+            prompt_duration_ns=result["prompt_eval_duration"],
+            output_token_count=result["eval_count"],
+            output_duration_ns=result["eval_duration"],
+            raw_response=result,
+        )
+    except Exception as error:
+        if record_trial is not None:
+            failed_record = TrialRecord(
+                schema_version="1.0",
+                model_name=model_name,
+                case_id=case.id,
+                repetition=repetition,
+                execution_mode=benchmark.execution.mode,
+                started_at=started_at,
+                finished_at=datetime.now(UTC),
+                status="failed",
+                error=ErrorInformation(
+                    error_type=type(error).__name__,
+                    message=str(error),
+                ),
+            )
+            # A persistence failure cannot make the measured failure disappear.
+            with suppress(Exception):
+                record_trial(failed_record)
+        raise
 
-    return ModelMeasurement(
-        model_name=model_name,
-        case_id=case.id,
-        repetition=repetition,
-        response_text=response_text,
-        is_correct=score_classification_response(response_text, case.expected),
-        client_duration_ns=client_duration_ns,
-        ollama_duration_ns=result["total_duration"],
-        load_duration_ns=result["load_duration"],
-        prompt_token_count=result["prompt_eval_count"],
-        prompt_duration_ns=result["prompt_eval_duration"],
-        output_token_count=result["eval_count"],
-        output_duration_ns=result["eval_duration"],
-        raw_response=result,
-    )
+    if record_trial is not None:
+        record_trial(
+            TrialRecord(
+                schema_version="1.0",
+                model_name=model_name,
+                case_id=case.id,
+                repetition=repetition,
+                execution_mode=benchmark.execution.mode,
+                started_at=started_at,
+                finished_at=datetime.now(UTC),
+                status="succeeded",
+                measurement=measurement,
+            )
+        )
+    return measurement
 
 
 def _measure_model_cases(
@@ -218,12 +302,20 @@ def _measure_model_cases(
     benchmark: BenchmarkSpec,
     cases: list[BenchmarkCase],
     model_name: str,
+    record_trial: TrialRecorder | None,
 ) -> list[ModelMeasurement]:
     measurements: list[ModelMeasurement] = []
     for case in cases:
         for repetition in range(1, benchmark.execution.repetitions + 1):
             measurements.append(
-                run_model(client, benchmark, case, model_name, repetition)
+                run_model(
+                    client,
+                    benchmark,
+                    case,
+                    model_name,
+                    repetition,
+                    record_trial,
+                )
             )
     return measurements
 
@@ -233,12 +325,15 @@ def _execute_warm_model(
     benchmark: BenchmarkSpec,
     cases: list[BenchmarkCase],
     model_name: str,
+    record_trial: TrialRecorder | None,
 ) -> list[ModelMeasurement]:
     unload_model(client, benchmark, model_name)
     try:
         for _ in range(benchmark.execution.warmup_runs):
             _warm_up_model(client, benchmark, cases[0], model_name)
-        measurements = _measure_model_cases(client, benchmark, cases, model_name)
+        measurements = _measure_model_cases(
+            client, benchmark, cases, model_name, record_trial
+        )
     except Exception:
         # Cleanup is best-effort when benchmark work has already failed; the
         # original error is the actionable cause and must remain visible.
@@ -254,6 +349,7 @@ def execute_benchmark(
     client: HttpClient,
     benchmark: BenchmarkSpec,
     cases: list[BenchmarkCase],
+    record_trial: TrialRecorder | None = None,
 ) -> list[ModelMeasurement]:
     measurements: list[ModelMeasurement] = []
 
@@ -262,12 +358,14 @@ def execute_benchmark(
             continue
         if benchmark.execution.mode == "warm":
             measurements.extend(
-                _execute_warm_model(client, benchmark, cases, model_name)
+                _execute_warm_model(client, benchmark, cases, model_name, record_trial)
             )
             continue
 
         unload_model(client, benchmark, model_name)
-        measurements.extend(_measure_model_cases(client, benchmark, cases, model_name))
+        measurements.extend(
+            _measure_model_cases(client, benchmark, cases, model_name, record_trial)
+        )
 
     return measurements
 

@@ -1,14 +1,13 @@
 from pathlib import Path
 
 from themis.config import load_benchmark
+from themis.persistence import run_persisted_benchmark
 from themis.runner import (
     MetricStatistics,
     ModelMeasurement,
     ModelPerformanceSummary,
     ModelQualitySummary,
     create_ollama_client,
-    export_benchmark_result,
-    run_benchmark,
 )
 
 BENCHMARK_PATH = Path("bench/sentiment.yaml")
@@ -70,8 +69,11 @@ def main() -> None:
             timeout=benchmark.request_timeout_seconds,
         )
         health_response.raise_for_status()
-        result = run_benchmark(client, BENCHMARK_PATH)
-        export_benchmark_result(result)
+        result, _ = run_persisted_benchmark(
+            client,
+            BENCHMARK_PATH,
+            ollama_version=health_response.json()["version"],
+        )
 
     print(f"\nrecorded measurements: {len(result.measurements)}")
     for measurement in result.measurements:
