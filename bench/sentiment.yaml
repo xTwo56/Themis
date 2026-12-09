@@ -1,4 +1,6 @@
 name: sentiment-classification-v1
+ollama_base_url: http://127.0.0.1:11434
+request_timeout_seconds: 60
 
 models:
   - qwen2.5:0.5b
@@ -17,6 +19,7 @@ generation:
 execution:
   warmup_runs: 1
   repetitions: 3
+  mode: warm
 
-dataset: datasets/sentiment.jsonl
+dataset: ../datasets/sentiment.jsonl
 scorer: classification

@@ -1,10 +1,12 @@
 import time
 from collections import defaultdict
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import mean, median
 from typing import Any, Literal, Protocol
 
+import httpx
 from pydantic import Field, field_validator, model_validator
 
 from themis.config import (
@@ -15,9 +17,6 @@ from themis.config import (
     load_dataset,
 )
 from themis.scoring import score_classification_response
-
-OLLAMA_GENERATE_URL = "http://127.0.0.1:11434/api/generate"
-OLLAMA_VERSION_URL = "http://127.0.0.1:11434/api/version"
 
 
 # measures individual case for a model
@@ -109,7 +108,64 @@ class Response(Protocol):
 
 
 class HttpClient(Protocol):
-    def post(self, url: str, *, json: dict[str, Any]) -> Response: ...
+    def post(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout: float,
+    ) -> Response: ...
+
+
+def create_ollama_client(benchmark: BenchmarkSpec) -> httpx.Client:
+    return httpx.Client(timeout=benchmark.request_timeout_seconds)
+
+
+def unload_model(
+    client: HttpClient,
+    benchmark: BenchmarkSpec,
+    model_name: str,
+) -> None:
+    """Unload a model without recording or timing a benchmark measurement."""
+    response = client.post(
+        benchmark.ollama_generate_url,
+        json={"model": model_name, "keep_alive": 0},
+        timeout=benchmark.request_timeout_seconds,
+    )
+    response.raise_for_status()
+
+
+def _inference_request_body(
+    benchmark: BenchmarkSpec,
+    case: BenchmarkCase,
+    model_name: str,
+) -> dict[str, Any]:
+    keep_alive = 0 if benchmark.execution.mode == "cold" else -1
+    return {
+        "model": model_name,
+        "prompt": benchmark.prompt_template.format(input=case.input),
+        "stream": False,
+        "keep_alive": keep_alive,
+        "options": {
+            "temperature": benchmark.generation.temperature,
+            "num_predict": benchmark.generation.max_output_tokens,
+            "num_ctx": benchmark.generation.context_length,
+        },
+    }
+
+
+def _warm_up_model(
+    client: HttpClient,
+    benchmark: BenchmarkSpec,
+    case: BenchmarkCase,
+    model_name: str,
+) -> None:
+    response = client.post(
+        benchmark.ollama_generate_url,
+        json=_inference_request_body(benchmark, case, model_name),
+        timeout=benchmark.request_timeout_seconds,
+    )
+    response.raise_for_status()
 
 
 def _request_model(
@@ -118,19 +174,13 @@ def _request_model(
     case: BenchmarkCase,
     model_name: str,
 ) -> tuple[dict[str, Any], int]:
-    request_body = {
-        "model": model_name,
-        "prompt": benchmark.prompt_template.format(input=case.input),
-        "stream": False,
-        "options": {
-            "temperature": benchmark.generation.temperature,
-            "num_predict": benchmark.generation.max_output_tokens,
-            "num_ctx": benchmark.generation.context_length,
-        },
-    }
-
+    request_body = _inference_request_body(benchmark, case, model_name)
     started_ns = time.perf_counter_ns()
-    response = client.post(OLLAMA_GENERATE_URL, json=request_body)
+    response = client.post(
+        benchmark.ollama_generate_url,
+        json=request_body,
+        timeout=benchmark.request_timeout_seconds,
+    )
     client_duration_ns = max(1, time.perf_counter_ns() - started_ns)
     response.raise_for_status()
     return response.json(), client_duration_ns
@@ -163,6 +213,43 @@ def run_model(
     )
 
 
+def _measure_model_cases(
+    client: HttpClient,
+    benchmark: BenchmarkSpec,
+    cases: list[BenchmarkCase],
+    model_name: str,
+) -> list[ModelMeasurement]:
+    measurements: list[ModelMeasurement] = []
+    for case in cases:
+        for repetition in range(1, benchmark.execution.repetitions + 1):
+            measurements.append(
+                run_model(client, benchmark, case, model_name, repetition)
+            )
+    return measurements
+
+
+def _execute_warm_model(
+    client: HttpClient,
+    benchmark: BenchmarkSpec,
+    cases: list[BenchmarkCase],
+    model_name: str,
+) -> list[ModelMeasurement]:
+    unload_model(client, benchmark, model_name)
+    try:
+        for _ in range(benchmark.execution.warmup_runs):
+            _warm_up_model(client, benchmark, cases[0], model_name)
+        measurements = _measure_model_cases(client, benchmark, cases, model_name)
+    except Exception:
+        # Cleanup is best-effort when benchmark work has already failed; the
+        # original error is the actionable cause and must remain visible.
+        with suppress(Exception):
+            unload_model(client, benchmark, model_name)
+        raise
+
+    unload_model(client, benchmark, model_name)
+    return measurements
+
+
 def execute_benchmark(
     client: HttpClient,
     benchmark: BenchmarkSpec,
@@ -171,15 +258,16 @@ def execute_benchmark(
     measurements: list[ModelMeasurement] = []
 
     for model_name in benchmark.models:
-        if cases:
-            for _ in range(benchmark.execution.warmup_runs):
-                _request_model(client, benchmark, cases[0], model_name)
+        if not cases:
+            continue
+        if benchmark.execution.mode == "warm":
+            measurements.extend(
+                _execute_warm_model(client, benchmark, cases, model_name)
+            )
+            continue
 
-        for case in cases:
-            for repetition in range(1, benchmark.execution.repetitions + 1):
-                measurements.append(
-                    run_model(client, benchmark, case, model_name, repetition)
-                )
+        unload_model(client, benchmark, model_name)
+        measurements.extend(_measure_model_cases(client, benchmark, cases, model_name))
 
     return measurements
 

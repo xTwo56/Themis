@@ -1,9 +1,18 @@
 import json
 from pathlib import Path
+from string import Formatter
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    RootModel,
+    field_validator,
+    model_validator,
+)
 
 
 class StrictModel(BaseModel):
@@ -22,6 +31,15 @@ class GenerationConfig(StrictModel):
 class ExecutionConfig(StrictModel):
     warmup_runs: int = Field(ge=0)
     repetitions: int = Field(ge=1)
+    mode: Literal["cold", "warm"] = "warm"
+
+    @model_validator(mode="after")
+    def warmups_match_execution_mode(self) -> "ExecutionConfig":
+        if self.mode == "cold" and self.warmup_runs != 0:
+            raise ValueError("cold mode does not allow warm-up runs")
+        if self.mode == "warm" and self.warmup_runs == 0:
+            raise ValueError("warm mode requires at least one warm-up run")
+        return self
 
 
 class BenchmarkSpec(StrictModel):
@@ -32,6 +50,53 @@ class BenchmarkSpec(StrictModel):
     execution: ExecutionConfig
     dataset: str = Field(min_length=1)
     scorer: Literal["classification"]
+    ollama_base_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
+    request_timeout_seconds: float = Field(default=60.0, gt=0.0)
+
+    @field_validator("models")
+    @classmethod
+    def model_names_are_valid(cls, models: list[str]) -> list[str]:
+        if any(not model.strip() for model in models):
+            raise ValueError("model names must not be empty")
+        if len(models) != len(set(models)):
+            raise ValueError("model names must be unique")
+        return models
+
+    @field_validator("prompt_template")
+    @classmethod
+    def prompt_has_one_input_field(cls, template: str) -> str:
+        try:
+            fields = [
+                field_name
+                for _, field_name, _, _ in Formatter().parse(template)
+                if field_name is not None
+            ]
+        except ValueError as error:
+            raise ValueError("prompt template is malformed") from error
+
+        if fields != ["input"]:
+            raise ValueError("prompt template must contain exactly one {input} field")
+
+        try:
+            template.format(input="validation input")
+        except (IndexError, KeyError, ValueError) as error:
+            raise ValueError("prompt template cannot format {input}") from error
+        return template
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def ollama_url_is_a_base_url(cls, url: HttpUrl) -> HttpUrl:
+        if url.query is not None or url.fragment is not None:
+            raise ValueError("Ollama base URL must not contain a query or fragment")
+        return url
+
+    @property
+    def ollama_generate_url(self) -> str:
+        return f"{str(self.ollama_base_url).rstrip('/')}/api/generate"
+
+    @property
+    def ollama_version_url(self) -> str:
+        return f"{str(self.ollama_base_url).rstrip('/')}/api/version"
 
 
 class BenchmarkCase(StrictModel):
@@ -53,10 +118,16 @@ class BenchmarkDataset(RootModel[list[BenchmarkCase]]):
 
 
 def load_benchmark(path: Path) -> BenchmarkSpec:
-    with path.open(encoding="utf-8") as file:
+    benchmark_path = path.resolve()
+    with benchmark_path.open(encoding="utf-8") as file:
         document: Any = yaml.safe_load(file)
 
-    return BenchmarkSpec.model_validate(document)
+    benchmark = BenchmarkSpec.model_validate(document)
+    dataset_path = Path(benchmark.dataset)
+    if not dataset_path.is_absolute():
+        dataset_path = benchmark_path.parent / dataset_path
+
+    return benchmark.model_copy(update={"dataset": str(dataset_path.resolve())})
 
 
 def load_dataset(path: Path) -> list[BenchmarkCase]:

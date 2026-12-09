@@ -2,12 +2,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from themis import runner
 from themis.config import BenchmarkCase, BenchmarkSpec
 from themis.runner import (
     BenchmarkResult,
     ModelMeasurement,
     aggregate_performance,
     aggregate_quality,
+    create_ollama_client,
     execute_benchmark,
     export_benchmark_result,
     run_model,
@@ -15,24 +19,43 @@ from themis.runner import (
 
 
 class StubResponse:
-    def __init__(self, result: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        result: dict[str, Any],
+        error: Exception | None = None,
+    ) -> None:
         self.result = result
+        self.error = error
 
     def raise_for_status(self) -> None:
-        pass
+        if self.error is not None:
+            raise self.error
 
     def json(self) -> dict[str, Any]:
         return self.result
 
 
 class StubClient:
-    def __init__(self, responses: list[str]) -> None:
+    def __init__(
+        self,
+        responses: list[str],
+        errors: dict[int, Exception] | None = None,
+    ) -> None:
         self.responses = iter(responses)
+        self.errors = errors or {}
         self.requests: list[dict[str, Any]] = []
 
-    def post(self, url: str, json: dict[str, Any]) -> StubResponse:
-        self.requests.append({"url": url, "json": json})
-        return StubResponse(make_raw_response(next(self.responses)))
+    def post(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout: float,
+    ) -> StubResponse:
+        self.requests.append({"url": url, "json": json, "timeout": timeout})
+        call_number = len(self.requests)
+        result = make_raw_response(next(self.responses)) if "prompt" in json else {}
+        return StubResponse(result, self.errors.get(call_number))
 
 
 def make_raw_response(response_text: str) -> dict[str, Any]:
@@ -47,20 +70,36 @@ def make_raw_response(response_text: str) -> dict[str, Any]:
     }
 
 
-def make_benchmark(*, repetitions: int = 1) -> BenchmarkSpec:
+def make_benchmark(
+    *,
+    repetitions: int = 1,
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: float = 60.0,
+    mode: str = "warm",
+    warmup_runs: int | None = None,
+    models: list[str] | None = None,
+) -> BenchmarkSpec:
+    if warmup_runs is None:
+        warmup_runs = 1 if mode == "warm" else 0
     return BenchmarkSpec.model_validate(
         {
             "name": "test",
-            "models": ["model-a", "model-b"],
+            "models": models or ["model-a", "model-b"],
             "prompt_template": "Classify: {input}",
             "generation": {
                 "temperature": 0.0,
                 "max_output_tokens": 8,
                 "context_length": 4096,
             },
-            "execution": {"warmup_runs": 0, "repetitions": repetitions},
+            "execution": {
+                "warmup_runs": warmup_runs,
+                "repetitions": repetitions,
+                "mode": mode,
+            },
             "dataset": "dataset.jsonl",
             "scorer": "classification",
+            "ollama_base_url": base_url,
+            "request_timeout_seconds": timeout,
         }
     )
 
@@ -98,14 +137,45 @@ def make_measurement(
 def test_run_model_propagates_case_id_and_correctness() -> None:
     client = StubClient([" Positive\n"])
     case = BenchmarkCase(id="case-123", input="Great", expected="positive")
+    benchmark = make_benchmark(
+        base_url="http://ollama.test:1234/",
+        timeout=17.5,
+    )
 
-    measurement = run_model(client, make_benchmark(), case, "model-a", 2)
+    measurement = run_model(client, benchmark, case, "model-a", 2)
 
     assert measurement.case_id == "case-123"
     assert measurement.is_correct is True
     assert measurement.response_text == " Positive\n"
     assert measurement.repetition == 2
     assert measurement.raw_response["response"] == " Positive\n"
+    assert client.requests == [
+        {
+            "url": "http://ollama.test:1234/api/generate",
+            "json": {
+                "model": "model-a",
+                "prompt": "Classify: Great",
+                "stream": False,
+                "keep_alive": -1,
+                "options": {
+                    "temperature": 0.0,
+                    "num_predict": 8,
+                    "num_ctx": 4096,
+                },
+            },
+            "timeout": 17.5,
+        }
+    ]
+
+
+def test_create_ollama_client_uses_configured_timeout() -> None:
+    benchmark = make_benchmark(timeout=23.5)
+
+    with create_ollama_client(benchmark) as client:
+        assert client.timeout.connect == 23.5
+        assert client.timeout.read == 23.5
+        assert client.timeout.write == 23.5
+        assert client.timeout.pool == 23.5
 
 
 def test_execute_benchmark_runs_each_case_model_and_repetition() -> None:
@@ -117,7 +187,7 @@ def test_execute_benchmark_runs_each_case_model_and_repetition() -> None:
 
     measurements = execute_benchmark(
         client,
-        make_benchmark(repetitions=2),
+        make_benchmark(repetitions=2, mode="cold"),
         cases,
     )
 
@@ -127,6 +197,180 @@ def test_execute_benchmark_runs_each_case_model_and_repetition() -> None:
         "model-a",
         "model-b",
     }
+
+
+def test_cold_execution_orders_lifecycle_and_measurements() -> None:
+    client = StubClient(["yes"] * 8)
+    cases = [
+        BenchmarkCase(id="one", input="First", expected="yes"),
+        BenchmarkCase(id="two", input="Second", expected="yes"),
+    ]
+    benchmark = make_benchmark(repetitions=2, mode="cold")
+
+    measurements = execute_benchmark(client, benchmark, cases)
+
+    assert [
+        (request["json"]["model"], request["json"].get("prompt", "unload"))
+        for request in client.requests
+    ] == [
+        ("model-a", "unload"),
+        ("model-a", "Classify: First"),
+        ("model-a", "Classify: First"),
+        ("model-a", "Classify: Second"),
+        ("model-a", "Classify: Second"),
+        ("model-b", "unload"),
+        ("model-b", "Classify: First"),
+        ("model-b", "Classify: First"),
+        ("model-b", "Classify: Second"),
+        ("model-b", "Classify: Second"),
+    ]
+    assert client.requests[0]["json"] == {
+        "model": "model-a",
+        "keep_alive": 0,
+    }
+    measured_requests = [
+        request for request in client.requests if "prompt" in request["json"]
+    ]
+    assert all(request["json"]["keep_alive"] == 0 for request in measured_requests)
+    assert len(measurements) == 8
+    assert [
+        (item.model_name, item.case_id, item.repetition) for item in measurements
+    ] == [
+        ("model-a", "one", 1),
+        ("model-a", "one", 2),
+        ("model-a", "two", 1),
+        ("model-a", "two", 2),
+        ("model-b", "one", 1),
+        ("model-b", "one", 2),
+        ("model-b", "two", 1),
+        ("model-b", "two", 2),
+    ]
+
+
+def test_warm_execution_orders_warmups_measurements_and_cleanup() -> None:
+    client = StubClient(["yes"] * 8)
+    cases = [
+        BenchmarkCase(id="one", input="First", expected="yes"),
+        BenchmarkCase(id="two", input="Second", expected="yes"),
+    ]
+    benchmark = make_benchmark(mode="warm", warmup_runs=2)
+
+    measurements = execute_benchmark(client, benchmark, cases)
+
+    assert [
+        (request["json"]["model"], request["json"].get("prompt", "unload"))
+        for request in client.requests
+    ] == [
+        ("model-a", "unload"),
+        ("model-a", "Classify: First"),
+        ("model-a", "Classify: First"),
+        ("model-a", "Classify: First"),
+        ("model-a", "Classify: Second"),
+        ("model-a", "unload"),
+        ("model-b", "unload"),
+        ("model-b", "Classify: First"),
+        ("model-b", "Classify: First"),
+        ("model-b", "Classify: First"),
+        ("model-b", "Classify: Second"),
+        ("model-b", "unload"),
+    ]
+    inference_requests = [
+        request for request in client.requests if "prompt" in request["json"]
+    ]
+    assert all(request["json"]["keep_alive"] == -1 for request in inference_requests)
+    assert len(measurements) == 4
+    assert [
+        (item.model_name, item.case_id, item.repetition) for item in measurements
+    ] == [
+        ("model-a", "one", 1),
+        ("model-a", "two", 1),
+        ("model-b", "one", 1),
+        ("model-b", "two", 1),
+    ]
+    assert sum(item.is_correct for item in measurements) == 4
+    assert [
+        summary.measured_run_count for summary in aggregate_performance(measurements)
+    ] == [
+        2,
+        2,
+    ]
+    assert [
+        summary.evaluated_run_count for summary in aggregate_quality(measurements)
+    ] == [
+        2,
+        2,
+    ]
+
+
+def test_warm_cleanup_runs_after_inference_failure() -> None:
+    inference_error = RuntimeError("inference failed")
+    client = StubClient(
+        ["warmup", "unused"],
+        errors={3: inference_error},
+    )
+    cases = [BenchmarkCase(id="one", input="First", expected="yes")]
+
+    with pytest.raises(RuntimeError, match="inference failed"):
+        execute_benchmark(client, make_benchmark(), cases)
+
+    assert [request["json"] for request in client.requests] == [
+        {"model": "model-a", "keep_alive": 0},
+        {
+            "model": "model-a",
+            "prompt": "Classify: First",
+            "stream": False,
+            "keep_alive": -1,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": 8,
+                "num_ctx": 4096,
+            },
+        },
+        {
+            "model": "model-a",
+            "prompt": "Classify: First",
+            "stream": False,
+            "keep_alive": -1,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": 8,
+                "num_ctx": 4096,
+            },
+        },
+        {"model": "model-a", "keep_alive": 0},
+    ]
+
+
+def test_cleanup_failure_does_not_replace_inference_error() -> None:
+    inference_error = RuntimeError("inference failed")
+    cleanup_error = RuntimeError("cleanup failed")
+    client = StubClient(
+        ["warmup", "unused"],
+        errors={3: inference_error, 4: cleanup_error},
+    )
+    cases = [BenchmarkCase(id="one", input="First", expected="yes")]
+
+    with pytest.raises(RuntimeError) as raised:
+        execute_benchmark(client, make_benchmark(), cases)
+
+    assert raised.value is inference_error
+    assert client.requests[-1]["json"] == {
+        "model": "model-a",
+        "keep_alive": 0,
+    }
+
+
+def test_client_timing_excludes_lifecycle_and_warmups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter([100, 150, 200, 270])
+    monkeypatch.setattr(runner.time, "perf_counter_ns", lambda: next(clock))
+    client = StubClient(["warmup", "yes", "warmup", "yes"])
+    cases = [BenchmarkCase(id="one", input="First", expected="yes")]
+
+    measurements = execute_benchmark(client, make_benchmark(), cases)
+
+    assert [item.client_duration_ns for item in measurements] == [50, 70]
 
 
 def test_aggregate_quality_counts_all_measurements() -> None:
@@ -300,7 +544,12 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
         output_duration_ns=543_210_987,
     )
     measurement.raw_response["nested"] = {"raw": [1, "two", True]}
-    benchmark = make_benchmark(repetitions=3)
+    benchmark = make_benchmark(
+        repetitions=3,
+        base_url="http://ollama.example:11434/",
+        timeout=45.5,
+        mode="cold",
+    )
     cases = [
         BenchmarkCase(
             id="case-001",
@@ -332,6 +581,11 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
     assert loaded.started_at == started_at
     assert loaded.ended_at == ended_at
     assert loaded.benchmark_spec == benchmark
+    assert loaded.benchmark_spec.execution.mode == "cold"
+    assert str(loaded.benchmark_spec.ollama_base_url) == (
+        "http://ollama.example:11434/"
+    )
+    assert loaded.benchmark_spec.request_timeout_seconds == 45.5
     assert loaded.cases == cases
     assert loaded.measurements[0].client_duration_ns == 987_654_321
     assert loaded.measurements[0].ollama_duration_ns == 876_543_210

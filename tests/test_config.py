@@ -1,13 +1,37 @@
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from themis.config import (
+    BenchmarkSpec,
     ExecutionConfig,
     load_benchmark,
     load_dataset,
 )
+
+
+def valid_benchmark_document() -> dict[str, object]:
+    return {
+        "name": "test-benchmark",
+        "models": ["model-a", "model-b"],
+        "prompt_template": "Classify: {input}",
+        "generation": {
+            "temperature": 0.0,
+            "max_output_tokens": 8,
+            "context_length": 4096,
+        },
+        "execution": {
+            "warmup_runs": 0,
+            "repetitions": 3,
+            "mode": "cold",
+        },
+        "dataset": "datasets/test.jsonl",
+        "scorer": "classification",
+        "ollama_base_url": "http://localhost:11434",
+        "request_timeout_seconds": 12.5,
+    }
 
 
 def test_execution_config_rejects_zero_repetitions() -> None:
@@ -53,6 +77,178 @@ scorer: classification
     assert benchmark.models == ["model-a", "model-b"]
     assert benchmark.execution.warmup_runs == 1
     assert benchmark.execution.repetitions == 3
+    assert benchmark.execution.mode == "warm"
+    assert str(benchmark.ollama_base_url) == "http://127.0.0.1:11434/"
+    assert benchmark.request_timeout_seconds == 60.0
+
+
+def test_benchmark_spec_accepts_execution_configuration() -> None:
+    benchmark = BenchmarkSpec.model_validate(valid_benchmark_document())
+
+    assert benchmark.execution.mode == "cold"
+    assert str(benchmark.ollama_base_url) == "http://localhost:11434/"
+    assert benchmark.request_timeout_seconds == 12.5
+
+
+@pytest.mark.parametrize(
+    ("base_url", "generate_url", "version_url"),
+    [
+        (
+            "http://localhost:11434",
+            "http://localhost:11434/api/generate",
+            "http://localhost:11434/api/version",
+        ),
+        (
+            "http://localhost:11434/",
+            "http://localhost:11434/api/generate",
+            "http://localhost:11434/api/version",
+        ),
+    ],
+)
+def test_benchmark_spec_joins_ollama_urls(
+    base_url: str,
+    generate_url: str,
+    version_url: str,
+) -> None:
+    document = valid_benchmark_document()
+    document["ollama_base_url"] = base_url
+
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    assert benchmark.ollama_generate_url == generate_url
+    assert benchmark.ollama_version_url == version_url
+
+
+def test_benchmark_spec_rejects_invalid_ollama_url() -> None:
+    document = valid_benchmark_document()
+    document["ollama_base_url"] = "not a URL"
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0])
+def test_benchmark_spec_rejects_non_positive_timeout(timeout: float) -> None:
+    document = valid_benchmark_document()
+    document["request_timeout_seconds"] = timeout
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
+def test_execution_config_rejects_unsupported_mode() -> None:
+    with pytest.raises(ValidationError):
+        ExecutionConfig(warmup_runs=0, repetitions=1, mode="mixed")
+
+
+def test_execution_config_rejects_cold_mode_with_warmups() -> None:
+    with pytest.raises(ValidationError):
+        ExecutionConfig(warmup_runs=1, repetitions=1, mode="cold")
+
+
+def test_execution_config_rejects_warm_mode_without_warmups() -> None:
+    with pytest.raises(ValidationError):
+        ExecutionConfig(warmup_runs=0, repetitions=1, mode="warm")
+
+
+@pytest.mark.parametrize("models", [["model-a", ""], ["model-a", "   "]])
+def test_benchmark_spec_rejects_empty_model_names(models: list[str]) -> None:
+    document = valid_benchmark_document()
+    document["models"] = models
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
+def test_benchmark_spec_rejects_duplicate_models() -> None:
+    document = valid_benchmark_document()
+    document["models"] = ["model-b", "model-a", "model-b"]
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
+def test_benchmark_spec_preserves_model_order() -> None:
+    document = valid_benchmark_document()
+    document["models"] = ["model-c", "model-a", "model-b"]
+
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    assert benchmark.models == ["model-c", "model-a", "model-b"]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Classify: {input}",
+        "Classify: {input!r}",
+        "Classify: {input:>20}",
+        "Literal {{brace}}: {input}",
+    ],
+)
+def test_benchmark_spec_accepts_valid_input_templates(template: str) -> None:
+    document = valid_benchmark_document()
+    document["prompt_template"] = template
+
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    assert benchmark.prompt_template == template
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "No replacement field",
+        "Malformed {input",
+        "Unsupported {text}",
+        "Too many {input} and {input}",
+        "Nested format {input:{width}}",
+    ],
+)
+def test_benchmark_spec_rejects_invalid_templates(template: str) -> None:
+    document = valid_benchmark_document()
+    document["prompt_template"] = template
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
+def test_load_benchmark_resolves_relative_dataset_from_yaml_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    benchmark_directory = tmp_path / "benchmark"
+    dataset_path = benchmark_directory / "data" / "cases.jsonl"
+    dataset_path.parent.mkdir(parents=True)
+    dataset_path.write_text(
+        '{"id":"case-1","input":"hello","expected":"neutral"}',
+        encoding="utf-8",
+    )
+    benchmark_path = benchmark_directory / "benchmark.yaml"
+    document = valid_benchmark_document()
+    document["dataset"] = "data/cases.jsonl"
+    benchmark_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    other_directory = tmp_path / "elsewhere"
+    other_directory.mkdir()
+    monkeypatch.chdir(other_directory)
+
+    benchmark = load_benchmark(benchmark_path)
+    cases = load_dataset(Path(benchmark.dataset))
+
+    assert Path(benchmark.dataset) == dataset_path.resolve()
+    assert cases[0].id == "case-1"
+
+
+def test_load_benchmark_preserves_absolute_dataset_path(tmp_path: Path) -> None:
+    dataset_path = tmp_path / "cases.jsonl"
+    benchmark_path = tmp_path / "benchmark.yaml"
+    document = valid_benchmark_document()
+    document["dataset"] = str(dataset_path)
+    benchmark_path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    benchmark = load_benchmark(benchmark_path)
+
+    assert Path(benchmark.dataset) == dataset_path.resolve()
 
 
 def test_load_dataset_returns_valid_cases(tmp_path: Path) -> None:

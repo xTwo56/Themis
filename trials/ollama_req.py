@@ -1,13 +1,12 @@
 from pathlib import Path
 
-import httpx
-
+from themis.config import load_benchmark
 from themis.runner import (
-    OLLAMA_VERSION_URL,
     MetricStatistics,
     ModelMeasurement,
     ModelPerformanceSummary,
     ModelQualitySummary,
+    create_ollama_client,
     export_benchmark_result,
     run_benchmark,
 )
@@ -64,8 +63,12 @@ def print_performance_summary(summary: ModelPerformanceSummary) -> None:
 
 
 def main() -> None:
-    with httpx.Client(timeout=60.0) as client:
-        health_response = client.get(OLLAMA_VERSION_URL)
+    benchmark = load_benchmark(BENCHMARK_PATH)
+    with create_ollama_client(benchmark) as client:
+        health_response = client.get(
+            benchmark.ollama_version_url,
+            timeout=benchmark.request_timeout_seconds,
+        )
         health_response.raise_for_status()
         result = run_benchmark(client, BENCHMARK_PATH)
         export_benchmark_result(result)
