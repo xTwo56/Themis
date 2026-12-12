@@ -32,6 +32,7 @@ class ExecutionConfig(StrictModel):
     warmup_runs: int = Field(ge=0)
     repetitions: int = Field(ge=1)
     mode: Literal["cold", "warm"] = "warm"
+    client_concurrency: int = Field(default=1, ge=1)
 
     @model_validator(mode="after")
     def warmups_match_execution_mode(self) -> "ExecutionConfig":
@@ -39,6 +40,8 @@ class ExecutionConfig(StrictModel):
             raise ValueError("cold mode does not allow warm-up runs")
         if self.mode == "warm" and self.warmup_runs == 0:
             raise ValueError("warm mode requires at least one warm-up run")
+        if self.mode == "cold" and self.client_concurrency > 1:
+            raise ValueError("cold mode requires client concurrency of 1")
         return self
 
 

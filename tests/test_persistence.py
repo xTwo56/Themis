@@ -298,13 +298,14 @@ def test_atomic_manifest_and_result_replacement(
         real_replace(source, destination)
 
     monkeypatch.setattr(persistence.os, "replace", record_replace)
+    timestamp = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
     store = RunPersistence.create(
         tmp_path,
         make_benchmark(),
         make_cases(),
         "0.12.0",
+        started_at=timestamp,
     )
-    timestamp = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
     result = BenchmarkResult(
         schema_version="1.0",
         started_at=timestamp,

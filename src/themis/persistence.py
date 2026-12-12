@@ -5,6 +5,7 @@ import tempfile
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 
 from pydantic import Field, ValidationError, field_validator, model_validator
@@ -99,6 +100,7 @@ class RunPersistence:
     def __init__(self, run_directory: Path, manifest: RunManifest) -> None:
         self.run_directory = run_directory
         self.manifest = manifest
+        self._trial_lock = Lock()
 
     @property
     def manifest_path(self) -> Path:
@@ -157,14 +159,15 @@ class RunPersistence:
 
     def append_trial(self, record: TrialRecord) -> None:
         encoded = (record.model_dump_json() + "\n").encode()
-        descriptor = os.open(self.trials_path, os.O_WRONLY | os.O_APPEND)
-        try:
-            written = os.write(descriptor, encoded)
-            if written != len(encoded):
-                raise OSError("incomplete trial record write")
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        with self._trial_lock:
+            descriptor = os.open(self.trials_path, os.O_WRONLY | os.O_APPEND)
+            try:
+                written = os.write(descriptor, encoded)
+                if written != len(encoded):
+                    raise OSError("incomplete trial record write")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
 
     def write_result(self, result: BenchmarkResult) -> None:
         atomic_write_text(self.result_path, result.model_dump_json(indent=2))
@@ -235,11 +238,13 @@ def run_persisted_benchmark(
 
     result_written = False
     try:
+        model_wall_durations_ns: dict[str, int] = {}
         measurements = execute_benchmark(
             client,
             benchmark,
             cases,
             record_trial=persistence.append_trial,
+            model_wall_durations_ns=model_wall_durations_ns,
         )
         result = BenchmarkResult(
             schema_version="1.0",
@@ -249,7 +254,9 @@ def run_persisted_benchmark(
             cases=cases,
             measurements=measurements,
             quality_summaries=aggregate_quality(measurements),
-            performance_summaries=aggregate_performance(measurements),
+            performance_summaries=aggregate_performance(
+                measurements, model_wall_durations_ns
+            ),
         )
         persistence.write_result(result)
         result_written = True

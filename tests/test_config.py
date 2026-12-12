@@ -160,6 +160,45 @@ def test_execution_config_rejects_unsupported_mode() -> None:
         ExecutionConfig(warmup_runs=0, repetitions=1, mode="mixed")
 
 
+def test_execution_config_defaults_to_one_client_request() -> None:
+    execution = ExecutionConfig(warmup_runs=1, repetitions=1)
+
+    assert execution.client_concurrency == 1
+
+
+@pytest.mark.parametrize("client_concurrency", [0, -1])
+def test_execution_config_rejects_non_positive_client_concurrency(
+    client_concurrency: int,
+) -> None:
+    with pytest.raises(ValidationError):
+        ExecutionConfig(
+            warmup_runs=1,
+            repetitions=1,
+            client_concurrency=client_concurrency,
+        )
+
+
+def test_execution_config_rejects_concurrent_cold_execution() -> None:
+    with pytest.raises(ValidationError, match="cold mode requires"):
+        ExecutionConfig(
+            warmup_runs=0,
+            repetitions=1,
+            mode="cold",
+            client_concurrency=2,
+        )
+
+
+def test_execution_config_accepts_concurrent_warm_execution() -> None:
+    execution = ExecutionConfig(
+        warmup_runs=1,
+        repetitions=1,
+        mode="warm",
+        client_concurrency=3,
+    )
+
+    assert execution.client_concurrency == 3
+
+
 def test_execution_config_rejects_cold_mode_with_warmups() -> None:
     with pytest.raises(ValidationError):
         ExecutionConfig(warmup_runs=1, repetitions=1, mode="cold")

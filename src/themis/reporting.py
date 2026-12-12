@@ -47,6 +47,7 @@ class ClassificationStatistics(StrictModel):
 class ModelModeReport(StrictModel):
     model_name: str = Field(min_length=1)
     execution_mode: Literal["cold", "warm"]
+    client_concurrency: int = Field(default=1, ge=1)
     total_trial_count: int = Field(ge=0)
     successful_trial_count: int = Field(ge=0)
     failed_trial_count: int = Field(ge=0)
@@ -59,6 +60,8 @@ class ModelModeReport(StrictModel):
     output_duration_ns: DistributionStatistics | None
     prompt_tokens_per_second: float | None = Field(default=None, ge=0.0)
     output_tokens_per_second: float | None = Field(default=None, ge=0.0)
+    measured_wall_duration_ns: int | None = Field(default=None, gt=0)
+    completed_trials_per_second: float | None = Field(default=None, ge=0.0)
 
     @model_validator(mode="after")
     def trial_counts_are_consistent(self) -> "ModelModeReport":
@@ -129,6 +132,7 @@ def _weighted_throughput(
 def _group_report(
     model_name: str,
     execution_mode: Literal["cold", "warm"],
+    client_concurrency: int,
     records: list[TrialRecord],
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
@@ -139,9 +143,21 @@ def _group_report(
     ]
     correct_count = sum(measurement.is_correct for measurement in measurements)
     evaluated_count = len(measurements)
+    measured_wall_duration_ns = (
+        max(record.finished_at for record in records)
+        - min(record.started_at for record in records)
+        if records
+        else None
+    )
+    measured_wall_ns = (
+        max(1, int(measured_wall_duration_ns.total_seconds() * 1_000_000_000))
+        if measured_wall_duration_ns is not None
+        else None
+    )
     return ModelModeReport(
         model_name=model_name,
         execution_mode=execution_mode,
+        client_concurrency=client_concurrency,
         total_trial_count=len(records),
         successful_trial_count=len(successful_records),
         failed_trial_count=sum(record.status == "failed" for record in records),
@@ -182,6 +198,12 @@ def _group_report(
             "output_token_count",
             "output_duration_ns",
         ),
+        measured_wall_duration_ns=measured_wall_ns,
+        completed_trials_per_second=(
+            len(records) / (measured_wall_ns / 1_000_000_000)
+            if measured_wall_ns is not None
+            else None
+        ),
     )
 
 
@@ -195,11 +217,16 @@ def build_benchmark_report(
     configured_mode = manifest.benchmark_spec.execution.mode
     for model_name in manifest.benchmark_spec.models:
         grouped[(model_name, configured_mode)]
-    for record in records:
+    for record in sorted(records, key=lambda item: item.sequence_index):
         grouped[(record.model_name, record.execution_mode)].append(record)
 
     groups = [
-        _group_report(model_name, execution_mode, group_records)
+        _group_report(
+            model_name,
+            execution_mode,
+            manifest.benchmark_spec.execution.client_concurrency,
+            group_records,
+        )
         for (model_name, execution_mode), group_records in grouped.items()
     ]
     return BenchmarkReport(
@@ -247,6 +274,12 @@ def _format_rate(value: float | None) -> str:
     return f"{value:.2f} tok/s"
 
 
+def _format_trial_rate(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.2f} trials/s"
+
+
 def render_benchmark_report(report: BenchmarkReport) -> str:
     """Render a concise, human-readable comparison of a stored benchmark run."""
     lines = [
@@ -269,7 +302,10 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         lines.extend(
             [
                 "",
-                f"{group.model_name} [{group.execution_mode}]",
+                (
+                    f"{group.model_name} [{group.execution_mode}] "
+                    f"client concurrency={group.client_concurrency}"
+                ),
                 (
                     "  trials: "
                     f"{group.total_trial_count} total, "
@@ -295,6 +331,12 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     "  TTFT: "
                     f"median {_format_duration(ttft.median if ttft else None)}, "
                     f"p95 {_format_duration(ttft.p95 if ttft else None)}"
+                ),
+                (
+                    "  measured wall: "
+                    f"{_format_duration(group.measured_wall_duration_ns)}, "
+                    "completed throughput "
+                    f"{_format_trial_rate(group.completed_trials_per_second)}"
                 ),
                 (
                     "  weighted throughput: "

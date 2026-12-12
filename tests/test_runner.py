@@ -79,6 +79,7 @@ def make_benchmark(
     warmup_runs: int | None = None,
     models: list[str] | None = None,
     response_mode: str = "buffered",
+    client_concurrency: int = 1,
 ) -> BenchmarkSpec:
     if warmup_runs is None:
         warmup_runs = 1 if mode == "warm" else 0
@@ -96,6 +97,7 @@ def make_benchmark(
                 "warmup_runs": warmup_runs,
                 "repetitions": repetitions,
                 "mode": mode,
+                "client_concurrency": client_concurrency,
             },
             "dataset": "dataset.jsonl",
             "scorer": "classification",
@@ -452,7 +454,7 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
         ),
     ]
 
-    summary = aggregate_performance(measurements)[0]
+    summary = aggregate_performance(measurements, {"model-a": 2_000_000_000})[0]
 
     assert summary.measured_run_count == 3
     assert summary.client_duration_ns.mean == 30
@@ -470,6 +472,8 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
     assert summary.output_tokens_per_second is not None
     assert summary.output_tokens_per_second.mean == 5
     assert summary.output_tokens_per_second.median == 4
+    assert summary.measured_wall_duration_ns == 2_000_000_000
+    assert summary.completed_trials_per_second == 1.5
 
 
 def test_aggregate_performance_groups_models() -> None:
@@ -562,6 +566,7 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
         timeout=45.5,
         mode="cold",
         response_mode="streaming",
+        client_concurrency=1,
     )
     cases = [
         BenchmarkCase(
@@ -600,6 +605,7 @@ def test_export_benchmark_result_round_trip(tmp_path: Path) -> None:
     )
     assert loaded.benchmark_spec.request_timeout_seconds == 45.5
     assert loaded.benchmark_spec.response_mode == "streaming"
+    assert loaded.benchmark_spec.execution.client_concurrency == 1
     assert loaded.cases == cases
     assert loaded.measurements[0].client_duration_ns == 987_654_321
     assert loaded.measurements[0].ttft_ns == 123_456_789
