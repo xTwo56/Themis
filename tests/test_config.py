@@ -199,6 +199,69 @@ def test_execution_config_accepts_concurrent_warm_execution() -> None:
     assert execution.client_concurrency == 3
 
 
+def test_execution_config_resolves_single_concurrency_as_one_level() -> None:
+    execution = ExecutionConfig(
+        warmup_runs=1,
+        repetitions=1,
+        mode="warm",
+        client_concurrency=3,
+    )
+
+    assert execution.client_concurrency_levels is None
+    assert execution.resolved_client_concurrency_levels == [3]
+
+
+def test_execution_config_preserves_declared_sweep_order() -> None:
+    execution = ExecutionConfig(
+        warmup_runs=1,
+        repetitions=1,
+        mode="warm",
+        client_concurrency_levels=[3, 1, 2],
+    )
+
+    assert execution.resolved_client_concurrency_levels == [3, 1, 2]
+    assert execution.model_dump() == {
+        "warmup_runs": 1,
+        "repetitions": 1,
+        "mode": "warm",
+        "client_concurrency_levels": [3, 1, 2],
+    }
+
+
+@pytest.mark.parametrize("levels", [[], [1, 1], [0, 1], [-1]])
+def test_execution_config_rejects_invalid_concurrency_levels(
+    levels: list[int],
+) -> None:
+    with pytest.raises(ValidationError):
+        ExecutionConfig(
+            warmup_runs=1,
+            repetitions=1,
+            client_concurrency_levels=levels,
+        )
+
+
+def test_execution_config_rejects_both_concurrency_fields() -> None:
+    with pytest.raises(ValidationError, match="either client_concurrency"):
+        ExecutionConfig.model_validate(
+            {
+                "warmup_runs": 1,
+                "repetitions": 1,
+                "client_concurrency": 1,
+                "client_concurrency_levels": [1, 2],
+            }
+        )
+
+
+def test_execution_config_rejects_concurrent_cold_sweep() -> None:
+    with pytest.raises(ValidationError, match="cold mode requires"):
+        ExecutionConfig(
+            warmup_runs=0,
+            repetitions=1,
+            mode="cold",
+            client_concurrency_levels=[1, 2],
+        )
+
+
 def test_execution_config_rejects_cold_mode_with_warmups() -> None:
     with pytest.raises(ValidationError):
         ExecutionConfig(warmup_runs=1, repetitions=1, mode="cold")

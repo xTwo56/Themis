@@ -29,6 +29,7 @@ class ModelMeasurement(StrictModel):
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
     sequence_index: int = Field(default=1, ge=1)
+    client_concurrency: int | None = Field(default=None, ge=1)
     response_text: str
     is_correct: bool
 
@@ -68,6 +69,7 @@ class TrialRecord(StrictModel):
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
     sequence_index: int = Field(default=1, ge=1)
+    client_concurrency: int | None = Field(default=None, ge=1)
     execution_mode: Literal["cold", "warm"]
     started_at: datetime
     finished_at: datetime
@@ -94,6 +96,7 @@ class TrialRecord(StrictModel):
                 or self.measurement.case_id != self.case_id
                 or self.measurement.repetition != self.repetition
                 or self.measurement.sequence_index != self.sequence_index
+                or self.measurement.client_concurrency != self.client_concurrency
             ):
                 raise ValueError("trial identity must match its measurement")
         elif self.error is None or self.measurement is not None:
@@ -107,6 +110,7 @@ TrialRecorder = Callable[[TrialRecord], None]
 # correctness
 class ModelQualitySummary(StrictModel):
     model_name: str = Field(min_length=1)
+    client_concurrency: int = Field(default=1, ge=1)
     evaluated_run_count: int = Field(ge=0)
     correct_run_count: int = Field(ge=0)
     accuracy: float = Field(ge=0.0, le=1.0)
@@ -120,6 +124,7 @@ class MetricStatistics(StrictModel):
 # efficiency
 class ModelPerformanceSummary(StrictModel):
     model_name: str = Field(min_length=1)
+    client_concurrency: int = Field(default=1, ge=1)
     measured_run_count: int = Field(ge=0)
     client_duration_ns: MetricStatistics
     ttft_ns: MetricStatistics | None = None
@@ -129,6 +134,8 @@ class ModelPerformanceSummary(StrictModel):
     output_tokens_per_second: MetricStatistics | None
     measured_wall_duration_ns: int | None = Field(default=None, gt=0)
     completed_trials_per_second: float | None = Field(default=None, ge=0.0)
+    failed_run_count: int = Field(default=0, ge=0)
+    failure_rate: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
 # measures complete execution (all models, all cases, all repetitions)
@@ -322,6 +329,7 @@ def run_model(
     repetition: int,
     record_trial: TrialRecorder | None = None,
     sequence_index: int = 1,
+    client_concurrency: int = 1,
 ) -> ModelMeasurement:
     started_at = datetime.now(UTC)
     try:
@@ -334,6 +342,7 @@ def run_model(
             case_id=case.id,
             repetition=repetition,
             sequence_index=sequence_index,
+            client_concurrency=client_concurrency,
             response_text=response_text,
             is_correct=score_classification_response(response_text, case.expected),
             client_duration_ns=client_duration_ns,
@@ -354,6 +363,7 @@ def run_model(
                 case_id=case.id,
                 repetition=repetition,
                 sequence_index=sequence_index,
+                client_concurrency=client_concurrency,
                 execution_mode=benchmark.execution.mode,
                 started_at=started_at,
                 finished_at=datetime.now(UTC),
@@ -376,6 +386,7 @@ def run_model(
                 case_id=case.id,
                 repetition=repetition,
                 sequence_index=sequence_index,
+                client_concurrency=client_concurrency,
                 execution_mode=benchmark.execution.mode,
                 started_at=started_at,
                 finished_at=datetime.now(UTC),
@@ -403,6 +414,7 @@ def _measure_model_cases(
     model_name: str,
     record_trial: TrialRecorder | None,
     sequence_start: int,
+    client_concurrency: int,
 ) -> list[ModelMeasurement]:
     jobs: list[tuple[int, BenchmarkCase, int]] = []
     sequence_index = sequence_start
@@ -411,7 +423,7 @@ def _measure_model_cases(
             jobs.append((sequence_index, case, repetition))
             sequence_index += 1
 
-    if benchmark.execution.client_concurrency == 1:
+    if client_concurrency == 1:
         measurements: list[ModelMeasurement] = []
         for job_sequence, case, repetition in jobs:
             measurements.append(
@@ -423,6 +435,7 @@ def _measure_model_cases(
                     repetition,
                     record_trial,
                     job_sequence,
+                    client_concurrency,
                 )
             )
         return measurements
@@ -431,7 +444,7 @@ def _measure_model_cases(
         _SynchronizedTrialRecorder(record_trial) if record_trial is not None else None
     )
     with ThreadPoolExecutor(
-        max_workers=benchmark.execution.client_concurrency,
+        max_workers=client_concurrency,
         thread_name_prefix="themis-trial",
     ) as executor:
         futures = [
@@ -444,6 +457,7 @@ def _measure_model_cases(
                 repetition,
                 synchronized_recorder,
                 job_sequence,
+                client_concurrency,
             )
             for job_sequence, case, repetition in jobs
         ]
@@ -457,6 +471,7 @@ def _execute_warm_model(
     model_name: str,
     record_trial: TrialRecorder | None,
     sequence_start: int,
+    client_concurrency: int,
 ) -> tuple[list[ModelMeasurement], int]:
     unload_model(client, benchmark, model_name)
     try:
@@ -470,6 +485,7 @@ def _execute_warm_model(
             model_name,
             record_trial,
             sequence_start,
+            client_concurrency,
         )
         measured_wall_duration_ns = max(1, time.monotonic_ns() - measured_started_ns)
     except Exception:
@@ -489,43 +505,48 @@ def execute_benchmark(
     cases: list[BenchmarkCase],
     record_trial: TrialRecorder | None = None,
     *,
-    model_wall_durations_ns: dict[str, int] | None = None,
+    model_wall_durations_ns: dict[tuple[str, int], int] | None = None,
 ) -> list[ModelMeasurement]:
     measurements: list[ModelMeasurement] = []
 
-    trials_per_model = len(cases) * benchmark.execution.repetitions
+    concurrency_levels = benchmark.execution.resolved_client_concurrency_levels
+    trials_per_level = len(cases) * benchmark.execution.repetitions
     for model_index, model_name in enumerate(benchmark.models):
         if not cases:
             continue
-        sequence_start = model_index * trials_per_model + 1
-        if benchmark.execution.mode == "warm":
-            model_measurements, measured_wall_duration_ns = _execute_warm_model(
-                client,
-                benchmark,
-                cases,
-                model_name,
-                record_trial,
-                sequence_start,
-            )
+        for level_index, client_concurrency in enumerate(concurrency_levels):
+            plan_index = model_index * len(concurrency_levels) + level_index
+            sequence_start = plan_index * trials_per_level + 1
+            if benchmark.execution.mode == "warm":
+                model_measurements, measured_wall_duration_ns = _execute_warm_model(
+                    client,
+                    benchmark,
+                    cases,
+                    model_name,
+                    record_trial,
+                    sequence_start,
+                    client_concurrency,
+                )
+            else:
+                unload_model(client, benchmark, model_name)
+                measured_started_ns = time.monotonic_ns()
+                model_measurements = _measure_model_cases(
+                    client,
+                    benchmark,
+                    cases,
+                    model_name,
+                    record_trial,
+                    sequence_start,
+                    client_concurrency,
+                )
+                measured_wall_duration_ns = max(
+                    1, time.monotonic_ns() - measured_started_ns
+                )
             measurements.extend(model_measurements)
             if model_wall_durations_ns is not None:
-                model_wall_durations_ns[model_name] = measured_wall_duration_ns
-            continue
-
-        unload_model(client, benchmark, model_name)
-        measured_started_ns = time.monotonic_ns()
-        model_measurements = _measure_model_cases(
-            client,
-            benchmark,
-            cases,
-            model_name,
-            record_trial,
-            sequence_start,
-        )
-        measured_wall_duration_ns = max(1, time.monotonic_ns() - measured_started_ns)
-        measurements.extend(model_measurements)
-        if model_wall_durations_ns is not None:
-            model_wall_durations_ns[model_name] = measured_wall_duration_ns
+                model_wall_durations_ns[(model_name, client_concurrency)] = (
+                    measured_wall_duration_ns
+                )
 
     return measurements
 
@@ -536,17 +557,20 @@ def aggregate_quality(
     if not measurements:
         return []
 
-    grouped: dict[str, list[ModelMeasurement]] = defaultdict(list)
+    grouped: dict[tuple[str, int], list[ModelMeasurement]] = defaultdict(list)
     for measurement in measurements:
-        grouped[measurement.model_name].append(measurement)
+        grouped[(measurement.model_name, measurement.client_concurrency or 1)].append(
+            measurement
+        )
 
     summaries: list[ModelQualitySummary] = []
-    for model_name, model_measurements in grouped.items():
+    for (model_name, client_concurrency), model_measurements in grouped.items():
         evaluated_run_count = len(model_measurements)
         correct_run_count = sum(item.is_correct for item in model_measurements)
         summaries.append(
             ModelQualitySummary(
                 model_name=model_name,
+                client_concurrency=client_concurrency,
                 evaluated_run_count=evaluated_run_count,
                 correct_run_count=correct_run_count,
                 accuracy=correct_run_count / evaluated_run_count,
@@ -571,25 +595,35 @@ def _optional_metric_statistics(
 
 def aggregate_performance(
     measurements: list[ModelMeasurement],
-    model_wall_durations_ns: dict[str, int] | None = None,
+    model_wall_durations_ns: dict[tuple[str, int], int] | dict[str, int] | None = None,
 ) -> list[ModelPerformanceSummary]:
     if not measurements:
         return []
 
-    grouped: dict[str, list[ModelMeasurement]] = defaultdict(list)
+    grouped: dict[tuple[str, int], list[ModelMeasurement]] = defaultdict(list)
     for measurement in measurements:
-        grouped[measurement.model_name].append(measurement)
+        grouped[(measurement.model_name, measurement.client_concurrency or 1)].append(
+            measurement
+        )
 
     summaries: list[ModelPerformanceSummary] = []
-    for model_name, model_measurements in grouped.items():
-        measured_wall_duration_ns = (
-            model_wall_durations_ns.get(model_name)
-            if model_wall_durations_ns is not None
-            else sum(item.client_duration_ns for item in model_measurements)
-        )
+    for (model_name, client_concurrency), model_measurements in grouped.items():
+        measured_wall_duration_ns = None
+        if model_wall_durations_ns is not None:
+            duration_lookup: Any = model_wall_durations_ns
+            measured_wall_duration_ns = duration_lookup.get(
+                (model_name, client_concurrency)
+            )
+            if measured_wall_duration_ns is None:
+                measured_wall_duration_ns = duration_lookup.get(model_name)
+        if measured_wall_duration_ns is None:
+            measured_wall_duration_ns = sum(
+                item.client_duration_ns for item in model_measurements
+            )
         summaries.append(
             ModelPerformanceSummary(
                 model_name=model_name,
+                client_concurrency=client_concurrency,
                 measured_run_count=len(model_measurements),
                 client_duration_ns=_metric_statistics(
                     [item.client_duration_ns for item in model_measurements]
@@ -629,7 +663,7 @@ def run_benchmark(
     started_at = datetime.now(UTC)
     benchmark = load_benchmark(benchmark_path)
     cases = load_dataset(Path(benchmark.dataset))
-    model_wall_durations_ns: dict[str, int] = {}
+    model_wall_durations_ns: dict[tuple[str, int], int] = {}
     measurements = execute_benchmark(
         client,
         benchmark,

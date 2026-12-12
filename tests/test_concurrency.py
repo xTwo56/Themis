@@ -8,9 +8,11 @@ from themis.persistence import RunManifest, RunPersistence, load_trial_records
 from themis.reporting import BenchmarkReport, build_benchmark_report
 from themis.runner import (
     BenchmarkResult,
+    ErrorInformation,
     ModelMeasurement,
     TrialRecord,
     aggregate_performance,
+    aggregate_quality,
     execute_benchmark,
 )
 
@@ -119,6 +121,41 @@ def make_cases() -> list[BenchmarkCase]:
         BenchmarkCase(id="two", input="Second", expected="yes"),
         BenchmarkCase(id="three", input="Third", expected="yes"),
     ]
+
+
+class SweepClient:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.events: list[tuple[str, str]] = []
+        self.needs_warmup: dict[str, bool] = {}
+
+    def post(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout: float,
+    ) -> StubResponse:
+        del url, timeout
+        model = json["model"]
+        with self.lock:
+            if "prompt" not in json:
+                self.events.append((model, "unload"))
+                self.needs_warmup[model] = True
+                return StubResponse("")
+            if self.needs_warmup.get(model, False):
+                self.events.append((model, "warmup"))
+                self.needs_warmup[model] = False
+            else:
+                self.events.append((model, json["prompt"]))
+        return StubResponse()
+
+
+def make_sweep_benchmark() -> BenchmarkSpec:
+    document = make_benchmark().model_dump()
+    document["execution"].pop("client_concurrency")
+    document["execution"]["client_concurrency_levels"] = [1, 2]
+    return BenchmarkSpec.model_validate(document)
 
 
 def test_concurrent_warm_execution_is_bounded_ordered_and_model_isolated() -> None:
@@ -281,3 +318,146 @@ def test_wall_throughput_and_shuffled_report_are_deterministic(tmp_path: Path) -
     assert loaded_result.benchmark_spec.execution.client_concurrency == 2
     assert loaded_result.measurements[0].sequence_index == 1
     assert loaded_result.performance_summaries[0].completed_trials_per_second == 1.5
+
+
+def test_sweep_runs_each_model_and_level_with_separate_lifecycle() -> None:
+    benchmark = make_sweep_benchmark()
+    client = SweepClient()
+    wall_durations: dict[tuple[str, int], int] = {}
+    records: list[TrialRecord] = []
+
+    measurements = execute_benchmark(
+        client,
+        benchmark,
+        make_cases(),
+        record_trial=records.append,
+        model_wall_durations_ns=wall_durations,
+    )
+
+    assert [(item.model_name, item.client_concurrency) for item in measurements] == [
+        ("model-a", 1),
+        ("model-a", 1),
+        ("model-a", 1),
+        ("model-a", 2),
+        ("model-a", 2),
+        ("model-a", 2),
+        ("model-b", 1),
+        ("model-b", 1),
+        ("model-b", 1),
+        ("model-b", 2),
+        ("model-b", 2),
+        ("model-b", 2),
+    ]
+    assert [item.sequence_index for item in measurements] == list(range(1, 13))
+    assert sorted(record.sequence_index for record in records) == list(range(1, 13))
+    assert all(
+        record.client_concurrency == record.measurement.client_concurrency
+        for record in records
+        if record.measurement is not None
+    )
+    assert set(wall_durations) == {
+        ("model-a", 1),
+        ("model-a", 2),
+        ("model-b", 1),
+        ("model-b", 2),
+    }
+    assert client.events.count(("model-a", "unload")) == 4
+    assert client.events.count(("model-b", "unload")) == 4
+    assert client.events.count(("model-a", "warmup")) == 2
+    assert client.events.count(("model-b", "warmup")) == 2
+    assert [event for model, event in client.events if model == "model-a"] == [
+        "unload",
+        "warmup",
+        "Classify: First",
+        "Classify: Second",
+        "Classify: Third",
+        "unload",
+        "unload",
+        "warmup",
+        "Classify: First",
+        "Classify: Second",
+        "Classify: Third",
+        "unload",
+    ]
+    first_model_b_event = next(
+        index for index, (model, _) in enumerate(client.events) if model == "model-b"
+    )
+    assert all(model == "model-a" for model, _ in client.events[:first_model_b_event])
+
+
+def test_sweep_summaries_reports_and_round_trips_are_per_level(tmp_path: Path) -> None:
+    benchmark = make_sweep_benchmark()
+    cases = make_cases()
+    client = SweepClient()
+    records: list[TrialRecord] = []
+    wall_durations: dict[tuple[str, int], int] = {}
+    measurements = execute_benchmark(
+        client,
+        benchmark,
+        cases,
+        record_trial=records.append,
+        model_wall_durations_ns=wall_durations,
+    )
+    records.append(
+        TrialRecord(
+            schema_version="1.0",
+            model_name="model-b",
+            case_id="failed-case",
+            repetition=1,
+            sequence_index=13,
+            client_concurrency=2,
+            execution_mode="warm",
+            started_at=datetime(2026, 12, 13, 8, 0, tzinfo=UTC),
+            finished_at=datetime(2026, 12, 13, 8, 0, 1, tzinfo=UTC),
+            status="failed",
+            error=ErrorInformation(error_type="RuntimeError", message="failed"),
+        )
+    )
+    quality = aggregate_quality(measurements)
+    performance = aggregate_performance(measurements, wall_durations)
+    store = RunPersistence.create(
+        tmp_path,
+        benchmark,
+        cases,
+        "test-version",
+        run_id="sweep-run",
+    )
+    report = build_benchmark_report(store.manifest, records)
+
+    expected_keys = [
+        ("model-a", 1),
+        ("model-a", 2),
+        ("model-b", 1),
+        ("model-b", 2),
+    ]
+    assert [(item.model_name, item.client_concurrency) for item in quality] == (
+        expected_keys
+    )
+    assert [(item.model_name, item.client_concurrency) for item in performance] == (
+        expected_keys
+    )
+    assert [(item.model_name, item.client_concurrency) for item in report.groups] == (
+        expected_keys
+    )
+    assert all(item.measured_run_count == 3 for item in performance)
+    assert all(item.completed_trials_per_second is not None for item in performance)
+    assert [item.total_trial_count for item in report.groups] == [3, 3, 3, 4]
+    assert [item.failure_rate for item in report.groups] == [0.0, 0.0, 0.0, 0.25]
+
+    result = BenchmarkResult(
+        schema_version="1.0",
+        started_at=datetime(2026, 12, 13, 8, 0, tzinfo=UTC),
+        ended_at=datetime(2026, 12, 13, 8, 1, tzinfo=UTC),
+        benchmark_spec=benchmark,
+        cases=cases,
+        measurements=measurements,
+        quality_summaries=quality,
+        performance_summaries=performance,
+    )
+    loaded_result = BenchmarkResult.model_validate_json(result.model_dump_json())
+    loaded_manifest = RunManifest.model_validate_json(store.manifest.model_dump_json())
+    loaded_report = BenchmarkReport.model_validate_json(report.model_dump_json())
+
+    assert loaded_result.benchmark_spec.execution.client_concurrency_levels == [1, 2]
+    assert loaded_manifest.benchmark_spec.execution.client_concurrency_levels == [1, 2]
+    assert [group.client_concurrency for group in loaded_report.groups] == [1, 2, 1, 2]

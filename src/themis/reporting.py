@@ -51,6 +51,7 @@ class ModelModeReport(StrictModel):
     total_trial_count: int = Field(ge=0)
     successful_trial_count: int = Field(ge=0)
     failed_trial_count: int = Field(ge=0)
+    failure_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     classification: ClassificationStatistics
     client_duration_ns: DistributionStatistics | None
     ttft_ns: DistributionStatistics | None = None
@@ -71,6 +72,13 @@ class ModelModeReport(StrictModel):
             raise ValueError("total trial count must equal successful plus failed")
         if self.classification.evaluated_count != self.successful_trial_count:
             raise ValueError("every successful classification trial must be evaluated")
+        expected_failure_rate = (
+            self.failed_trial_count / self.total_trial_count
+            if self.total_trial_count
+            else 0.0
+        )
+        if self.failure_rate is not None and self.failure_rate != expected_failure_rate:
+            raise ValueError("failure rate is inconsistent with trial counts")
         return self
 
 
@@ -161,6 +169,11 @@ def _group_report(
         total_trial_count=len(records),
         successful_trial_count=len(successful_records),
         failed_trial_count=sum(record.status == "failed" for record in records),
+        failure_rate=(
+            sum(record.status == "failed" for record in records) / len(records)
+            if records
+            else 0.0
+        ),
         classification=ClassificationStatistics(
             correct_count=correct_count,
             evaluated_count=evaluated_count,
@@ -213,21 +226,36 @@ def build_benchmark_report(
     *,
     generated_at: datetime | None = None,
 ) -> BenchmarkReport:
-    grouped: dict[tuple[str, str], list[TrialRecord]] = defaultdict(list)
+    grouped: dict[tuple[str, str, int], list[TrialRecord]] = defaultdict(list)
     configured_mode = manifest.benchmark_spec.execution.mode
     for model_name in manifest.benchmark_spec.models:
-        grouped[(model_name, configured_mode)]
+        for (
+            client_concurrency
+        ) in manifest.benchmark_spec.execution.resolved_client_concurrency_levels:
+            grouped[(model_name, configured_mode, client_concurrency)]
     for record in sorted(records, key=lambda item: item.sequence_index):
-        grouped[(record.model_name, record.execution_mode)].append(record)
+        record_concurrency = record.client_concurrency
+        if record_concurrency is None:
+            configured_levels = (
+                manifest.benchmark_spec.execution.resolved_client_concurrency_levels
+            )
+            record_concurrency = configured_levels[0]
+        grouped[(record.model_name, record.execution_mode, record_concurrency)].append(
+            record
+        )
 
     groups = [
         _group_report(
             model_name,
             execution_mode,
-            manifest.benchmark_spec.execution.client_concurrency,
+            client_concurrency,
             group_records,
         )
-        for (model_name, execution_mode), group_records in grouped.items()
+        for (
+            model_name,
+            execution_mode,
+            client_concurrency,
+        ), group_records in grouped.items()
     ]
     return BenchmarkReport(
         schema_version="1.0",
@@ -311,6 +339,14 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     f"{group.total_trial_count} total, "
                     f"{group.successful_trial_count} succeeded, "
                     f"{group.failed_trial_count} failed"
+                ),
+                (
+                    "  failure rate: "
+                    + (
+                        "n/a"
+                        if group.failure_rate is None
+                        else f"{group.failure_rate:.1%}"
+                    )
                 ),
                 (
                     "  accuracy: "

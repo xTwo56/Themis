@@ -238,7 +238,7 @@ def run_persisted_benchmark(
 
     result_written = False
     try:
-        model_wall_durations_ns: dict[str, int] = {}
+        model_wall_durations_ns: dict[tuple[str, int], int] = {}
         measurements = execute_benchmark(
             client,
             benchmark,

@@ -11,6 +11,7 @@ from pydantic import (
     HttpUrl,
     RootModel,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -33,6 +34,30 @@ class ExecutionConfig(StrictModel):
     repetitions: int = Field(ge=1)
     mode: Literal["cold", "warm"] = "warm"
     client_concurrency: int = Field(default=1, ge=1)
+    client_concurrency_levels: list[int] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def concurrency_fields_are_exclusive(cls, data: object) -> object:
+        if isinstance(data, dict) and {
+            "client_concurrency",
+            "client_concurrency_levels",
+        }.issubset(data):
+            raise ValueError(
+                "define either client_concurrency or client_concurrency_levels, not both"
+            )
+        return data
+
+    @field_validator("client_concurrency_levels")
+    @classmethod
+    def concurrency_levels_are_valid(cls, levels: list[int] | None) -> list[int] | None:
+        if levels is None:
+            return None
+        if any(level < 1 for level in levels):
+            raise ValueError("client concurrency levels must be positive")
+        if len(levels) != len(set(levels)):
+            raise ValueError("client concurrency levels must be unique")
+        return levels
 
     @model_validator(mode="after")
     def warmups_match_execution_mode(self) -> "ExecutionConfig":
@@ -40,9 +65,24 @@ class ExecutionConfig(StrictModel):
             raise ValueError("cold mode does not allow warm-up runs")
         if self.mode == "warm" and self.warmup_runs == 0:
             raise ValueError("warm mode requires at least one warm-up run")
-        if self.mode == "cold" and self.client_concurrency > 1:
+        if self.mode == "cold" and any(
+            level > 1 for level in self.resolved_client_concurrency_levels
+        ):
             raise ValueError("cold mode requires client concurrency of 1")
         return self
+
+    @property
+    def resolved_client_concurrency_levels(self) -> list[int]:
+        return self.client_concurrency_levels or [self.client_concurrency]
+
+    @model_serializer(mode="wrap")
+    def serialize_concurrency(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.client_concurrency_levels is None:
+            data.pop("client_concurrency_levels", None)
+        else:
+            data.pop("client_concurrency", None)
+        return data
 
 
 class BenchmarkSpec(StrictModel):

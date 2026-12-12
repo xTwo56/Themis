@@ -162,6 +162,7 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_a.total_trial_count == 3
     assert model_a.successful_trial_count == 2
     assert model_a.failed_trial_count == 1
+    assert model_a.failure_rate == 1 / 3
     assert model_a.classification.correct_count == 1
     assert model_a.classification.evaluated_count == 2
     assert model_a.classification.accuracy == 0.5
