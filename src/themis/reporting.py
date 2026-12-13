@@ -63,6 +63,10 @@ class ModelModeReport(StrictModel):
     output_tokens_per_second: float | None = Field(default=None, ge=0.0)
     measured_wall_duration_ns: int | None = Field(default=None, gt=0)
     completed_trials_per_second: float | None = Field(default=None, ge=0.0)
+    offered_requests_per_second: float | None = Field(default=None, gt=0.0)
+    achieved_requests_per_second: float | None = Field(default=None, ge=0.0)
+    scheduling_delay_ns: DistributionStatistics | None = None
+    peak_in_flight_requests: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def trial_counts_are_consistent(self) -> "ModelModeReport":
@@ -142,6 +146,7 @@ def _group_report(
     execution_mode: Literal["cold", "warm"],
     client_concurrency: int,
     records: list[TrialRecord],
+    offered_requests_per_second: float | None,
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
     measurements = [
@@ -160,6 +165,11 @@ def _group_report(
     measured_wall_ns = (
         max(1, int(measured_wall_duration_ns.total_seconds() * 1_000_000_000))
         if measured_wall_duration_ns is not None
+        else None
+    )
+    achieved_requests_per_second = (
+        len(records) / (measured_wall_ns / 1_000_000_000)
+        if measured_wall_ns is not None
         else None
     )
     return ModelModeReport(
@@ -212,12 +222,39 @@ def _group_report(
             "output_duration_ns",
         ),
         measured_wall_duration_ns=measured_wall_ns,
-        completed_trials_per_second=(
-            len(records) / (measured_wall_ns / 1_000_000_000)
-            if measured_wall_ns is not None
+        completed_trials_per_second=achieved_requests_per_second,
+        offered_requests_per_second=offered_requests_per_second,
+        achieved_requests_per_second=achieved_requests_per_second,
+        scheduling_delay_ns=_distribution(
+            [
+                record.scheduling_delay_ns
+                for record in records
+                if record.scheduling_delay_ns is not None
+            ]
+        ),
+        peak_in_flight_requests=(
+            _peak_in_flight(records)
+            if offered_requests_per_second is not None and records
             else None
         ),
     )
+
+
+def _peak_in_flight(records: list[TrialRecord]) -> int:
+    events = [
+        event
+        for record in records
+        for event in ((record.started_at, 1), (record.finished_at, -1))
+    ]
+    # Starts sort before finishes at the same instant so a zero-duration trial
+    # still represents one in-flight request.
+    events.sort(key=lambda event: (event[0], -event[1]))
+    active = 0
+    peak = 0
+    for _, delta in events:
+        active += delta
+        peak = max(peak, active)
+    return peak
 
 
 def build_benchmark_report(
@@ -250,6 +287,7 @@ def build_benchmark_report(
             execution_mode,
             client_concurrency,
             group_records,
+            manifest.benchmark_spec.execution.request_rate_per_second,
         )
         for (
             model_name,
@@ -327,6 +365,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         client = group.client_duration_ns
         ollama = group.ollama_duration_ns
         ttft = group.ttft_ns
+        scheduling_delay = group.scheduling_delay_ns
         lines.extend(
             [
                 "",
@@ -373,6 +412,20 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     f"{_format_duration(group.measured_wall_duration_ns)}, "
                     "completed throughput "
                     f"{_format_trial_rate(group.completed_trials_per_second)}"
+                ),
+                (
+                    "  request rate: offered "
+                    f"{_format_trial_rate(group.offered_requests_per_second)}, "
+                    "achieved "
+                    f"{_format_trial_rate(group.achieved_requests_per_second)}, "
+                    f"peak in-flight {group.peak_in_flight_requests or 'n/a'}"
+                ),
+                (
+                    "  scheduling delay: "
+                    "median "
+                    f"{_format_duration(scheduling_delay.median if scheduling_delay else None)}, "
+                    "p95 "
+                    f"{_format_duration(scheduling_delay.p95 if scheduling_delay else None)}"
                 ),
                 (
                     "  weighted throughput: "

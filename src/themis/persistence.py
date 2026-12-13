@@ -239,12 +239,14 @@ def run_persisted_benchmark(
     result_written = False
     try:
         model_wall_durations_ns: dict[tuple[str, int], int] = {}
+        model_peak_in_flight: dict[tuple[str, int], int] = {}
         measurements = execute_benchmark(
             client,
             benchmark,
             cases,
             record_trial=persistence.append_trial,
             model_wall_durations_ns=model_wall_durations_ns,
+            model_peak_in_flight=model_peak_in_flight,
         )
         result = BenchmarkResult(
             schema_version="1.0",
@@ -255,7 +257,7 @@ def run_persisted_benchmark(
             measurements=measurements,
             quality_summaries=aggregate_quality(measurements),
             performance_summaries=aggregate_performance(
-                measurements, model_wall_durations_ns
+                measurements, model_wall_durations_ns, model_peak_in_flight
             ),
         )
         persistence.write_result(result)

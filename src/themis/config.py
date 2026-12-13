@@ -35,6 +35,7 @@ class ExecutionConfig(StrictModel):
     mode: Literal["cold", "warm"] = "warm"
     client_concurrency: int = Field(default=1, ge=1)
     client_concurrency_levels: list[int] | None = Field(default=None, min_length=1)
+    request_rate_per_second: float | None = Field(default=None, gt=0.0)
 
     @model_validator(mode="before")
     @classmethod
@@ -69,6 +70,15 @@ class ExecutionConfig(StrictModel):
             level > 1 for level in self.resolved_client_concurrency_levels
         ):
             raise ValueError("cold mode requires client concurrency of 1")
+        if self.mode == "cold" and self.request_rate_per_second is not None:
+            raise ValueError("cold mode does not allow fixed request rates")
+        if (
+            self.client_concurrency_levels is not None
+            and self.request_rate_per_second is not None
+        ):
+            raise ValueError(
+                "fixed request rates cannot be combined with concurrency sweeps"
+            )
         return self
 
     @property
@@ -78,6 +88,8 @@ class ExecutionConfig(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_concurrency(self, handler: Any) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
+        if self.request_rate_per_second is None:
+            data.pop("request_rate_per_second", None)
         if self.client_concurrency_levels is None:
             data.pop("client_concurrency_levels", None)
         else:

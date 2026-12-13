@@ -2,7 +2,7 @@ import json
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +30,9 @@ class ModelMeasurement(StrictModel):
     repetition: int = Field(ge=1)
     sequence_index: int = Field(default=1, ge=1)
     client_concurrency: int | None = Field(default=None, ge=1)
+    request_rate_per_second: float | None = Field(default=None, gt=0.0)
+    scheduled_offset_ns: int | None = Field(default=None, ge=0)
+    scheduling_delay_ns: int | None = Field(default=None, ge=0)
     response_text: str
     is_correct: bool
 
@@ -44,6 +47,19 @@ class ModelMeasurement(StrictModel):
     output_duration_ns: int = Field(ge=0)
 
     raw_response: dict[str, Any]
+
+    @model_validator(mode="after")
+    def scheduling_fields_are_consistent(self) -> "ModelMeasurement":
+        scheduling_values = (self.scheduled_offset_ns, self.scheduling_delay_ns)
+        if self.request_rate_per_second is None and any(
+            value is not None for value in scheduling_values
+        ):
+            raise ValueError("scheduled timing requires a request rate")
+        if self.request_rate_per_second is not None and any(
+            value is None for value in scheduling_values
+        ):
+            raise ValueError("rate-limited measurements require scheduled timing")
+        return self
 
     @property
     def prompt_tokens_per_second(self) -> float | None:
@@ -70,6 +86,9 @@ class TrialRecord(StrictModel):
     repetition: int = Field(ge=1)
     sequence_index: int = Field(default=1, ge=1)
     client_concurrency: int | None = Field(default=None, ge=1)
+    request_rate_per_second: float | None = Field(default=None, gt=0.0)
+    scheduled_offset_ns: int | None = Field(default=None, ge=0)
+    scheduling_delay_ns: int | None = Field(default=None, ge=0)
     execution_mode: Literal["cold", "warm"]
     started_at: datetime
     finished_at: datetime
@@ -86,6 +105,15 @@ class TrialRecord(StrictModel):
 
     @model_validator(mode="after")
     def outcome_is_consistent(self) -> "TrialRecord":
+        scheduling_values = (self.scheduled_offset_ns, self.scheduling_delay_ns)
+        if self.request_rate_per_second is None and any(
+            value is not None for value in scheduling_values
+        ):
+            raise ValueError("scheduled timing requires a request rate")
+        if self.request_rate_per_second is not None and any(
+            value is None for value in scheduling_values
+        ):
+            raise ValueError("rate-limited trials require scheduled timing")
         if self.finished_at < self.started_at:
             raise ValueError("trial finish timestamp cannot precede start timestamp")
         if self.status == "succeeded":
@@ -97,6 +125,10 @@ class TrialRecord(StrictModel):
                 or self.measurement.repetition != self.repetition
                 or self.measurement.sequence_index != self.sequence_index
                 or self.measurement.client_concurrency != self.client_concurrency
+                or self.measurement.request_rate_per_second
+                != self.request_rate_per_second
+                or self.measurement.scheduled_offset_ns != self.scheduled_offset_ns
+                or self.measurement.scheduling_delay_ns != self.scheduling_delay_ns
             ):
                 raise ValueError("trial identity must match its measurement")
         elif self.error is None or self.measurement is not None:
@@ -136,6 +168,10 @@ class ModelPerformanceSummary(StrictModel):
     completed_trials_per_second: float | None = Field(default=None, ge=0.0)
     failed_run_count: int = Field(default=0, ge=0)
     failure_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    offered_requests_per_second: float | None = Field(default=None, gt=0.0)
+    achieved_requests_per_second: float | None = Field(default=None, ge=0.0)
+    scheduling_delay_ns: MetricStatistics | None = None
+    peak_in_flight_requests: int | None = Field(default=None, ge=1)
 
 
 # measures complete execution (all models, all cases, all repetitions)
@@ -330,6 +366,9 @@ def run_model(
     record_trial: TrialRecorder | None = None,
     sequence_index: int = 1,
     client_concurrency: int = 1,
+    request_rate_per_second: float | None = None,
+    scheduled_offset_ns: int | None = None,
+    scheduling_delay_ns: int | None = None,
 ) -> ModelMeasurement:
     started_at = datetime.now(UTC)
     try:
@@ -343,6 +382,9 @@ def run_model(
             repetition=repetition,
             sequence_index=sequence_index,
             client_concurrency=client_concurrency,
+            request_rate_per_second=request_rate_per_second,
+            scheduled_offset_ns=scheduled_offset_ns,
+            scheduling_delay_ns=scheduling_delay_ns,
             response_text=response_text,
             is_correct=score_classification_response(response_text, case.expected),
             client_duration_ns=client_duration_ns,
@@ -364,6 +406,9 @@ def run_model(
                 repetition=repetition,
                 sequence_index=sequence_index,
                 client_concurrency=client_concurrency,
+                request_rate_per_second=request_rate_per_second,
+                scheduled_offset_ns=scheduled_offset_ns,
+                scheduling_delay_ns=scheduling_delay_ns,
                 execution_mode=benchmark.execution.mode,
                 started_at=started_at,
                 finished_at=datetime.now(UTC),
@@ -387,6 +432,9 @@ def run_model(
                 repetition=repetition,
                 sequence_index=sequence_index,
                 client_concurrency=client_concurrency,
+                request_rate_per_second=request_rate_per_second,
+                scheduled_offset_ns=scheduled_offset_ns,
+                scheduling_delay_ns=scheduling_delay_ns,
                 execution_mode=benchmark.execution.mode,
                 started_at=started_at,
                 finished_at=datetime.now(UTC),
@@ -415,13 +463,29 @@ def _measure_model_cases(
     record_trial: TrialRecorder | None,
     sequence_start: int,
     client_concurrency: int,
-) -> list[ModelMeasurement]:
+    measured_started_ns: int,
+    monotonic_ns: Callable[[], int],
+    sleep: Callable[[float], None],
+) -> tuple[list[ModelMeasurement], int | None]:
     jobs: list[tuple[int, BenchmarkCase, int]] = []
     sequence_index = sequence_start
     for case in cases:
         for repetition in range(1, benchmark.execution.repetitions + 1):
             jobs.append((sequence_index, case, repetition))
             sequence_index += 1
+
+    if benchmark.execution.request_rate_per_second is not None:
+        return _measure_rate_limited_jobs(
+            client,
+            benchmark,
+            model_name,
+            record_trial,
+            jobs,
+            client_concurrency,
+            measured_started_ns,
+            monotonic_ns,
+            sleep,
+        )
 
     if client_concurrency == 1:
         measurements: list[ModelMeasurement] = []
@@ -438,7 +502,7 @@ def _measure_model_cases(
                     client_concurrency,
                 )
             )
-        return measurements
+        return measurements, None
 
     synchronized_recorder = (
         _SynchronizedTrialRecorder(record_trial) if record_trial is not None else None
@@ -461,7 +525,66 @@ def _measure_model_cases(
             )
             for job_sequence, case, repetition in jobs
         ]
-        return [future.result() for future in futures]
+        return [future.result() for future in futures], None
+
+
+def _measure_rate_limited_jobs(
+    client: HttpClient,
+    benchmark: BenchmarkSpec,
+    model_name: str,
+    record_trial: TrialRecorder | None,
+    jobs: list[tuple[int, BenchmarkCase, int]],
+    client_concurrency: int,
+    measured_started_ns: int,
+    monotonic_ns: Callable[[], int],
+    sleep: Callable[[float], None],
+) -> tuple[list[ModelMeasurement], int]:
+    request_rate = benchmark.execution.request_rate_per_second
+    if request_rate is None:
+        raise ValueError("request rate is required for rate-limited execution")
+
+    synchronized_recorder = (
+        _SynchronizedTrialRecorder(record_trial) if record_trial is not None else None
+    )
+    interval_ns = 1_000_000_000 / request_rate
+    futures: list[Future[ModelMeasurement]] = []
+    pending: set[Future[ModelMeasurement]] = set()
+    peak_in_flight = 0
+    with ThreadPoolExecutor(
+        max_workers=client_concurrency,
+        thread_name_prefix="themis-rate-trial",
+    ) as executor:
+        for job_index, (job_sequence, case, repetition) in enumerate(jobs):
+            pending = {future for future in pending if not future.done()}
+            while len(pending) >= client_concurrency:
+                _, pending = wait(pending, return_when=FIRST_COMPLETED)
+
+            scheduled_offset_ns = round(job_index * interval_ns)
+            scheduled_at_ns = measured_started_ns + scheduled_offset_ns
+            now_ns = monotonic_ns()
+            if now_ns < scheduled_at_ns:
+                sleep((scheduled_at_ns - now_ns) / 1_000_000_000)
+            scheduling_delay_ns = max(0, monotonic_ns() - scheduled_at_ns)
+
+            future = executor.submit(
+                run_model,
+                client,
+                benchmark,
+                case,
+                model_name,
+                repetition,
+                synchronized_recorder,
+                job_sequence,
+                client_concurrency,
+                request_rate,
+                scheduled_offset_ns,
+                scheduling_delay_ns,
+            )
+            futures.append(future)
+            pending.add(future)
+            peak_in_flight = max(peak_in_flight, len(pending))
+
+        return [future.result() for future in futures], peak_in_flight
 
 
 def _execute_warm_model(
@@ -472,13 +595,15 @@ def _execute_warm_model(
     record_trial: TrialRecorder | None,
     sequence_start: int,
     client_concurrency: int,
-) -> tuple[list[ModelMeasurement], int]:
+    monotonic_ns: Callable[[], int],
+    sleep: Callable[[float], None],
+) -> tuple[list[ModelMeasurement], int, int | None]:
     unload_model(client, benchmark, model_name)
     try:
         for _ in range(benchmark.execution.warmup_runs):
             _warm_up_model(client, benchmark, cases[0], model_name)
-        measured_started_ns = time.monotonic_ns()
-        measurements = _measure_model_cases(
+        measured_started_ns = monotonic_ns()
+        measurements, peak_in_flight = _measure_model_cases(
             client,
             benchmark,
             cases,
@@ -486,8 +611,11 @@ def _execute_warm_model(
             record_trial,
             sequence_start,
             client_concurrency,
+            measured_started_ns,
+            monotonic_ns,
+            sleep,
         )
-        measured_wall_duration_ns = max(1, time.monotonic_ns() - measured_started_ns)
+        measured_wall_duration_ns = max(1, monotonic_ns() - measured_started_ns)
     except Exception:
         # Cleanup is best-effort when benchmark work has already failed; the
         # original error is the actionable cause and must remain visible.
@@ -496,7 +624,7 @@ def _execute_warm_model(
         raise
 
     unload_model(client, benchmark, model_name)
-    return measurements, measured_wall_duration_ns
+    return measurements, measured_wall_duration_ns, peak_in_flight
 
 
 def execute_benchmark(
@@ -506,8 +634,13 @@ def execute_benchmark(
     record_trial: TrialRecorder | None = None,
     *,
     model_wall_durations_ns: dict[tuple[str, int], int] | None = None,
+    model_peak_in_flight: dict[tuple[str, int], int] | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> list[ModelMeasurement]:
     measurements: list[ModelMeasurement] = []
+    clock = monotonic_ns or time.monotonic_ns
+    wait_for_time = sleep or time.sleep
 
     concurrency_levels = benchmark.execution.resolved_client_concurrency_levels
     trials_per_level = len(cases) * benchmark.execution.repetitions
@@ -518,7 +651,11 @@ def execute_benchmark(
             plan_index = model_index * len(concurrency_levels) + level_index
             sequence_start = plan_index * trials_per_level + 1
             if benchmark.execution.mode == "warm":
-                model_measurements, measured_wall_duration_ns = _execute_warm_model(
+                (
+                    model_measurements,
+                    measured_wall_duration_ns,
+                    peak_in_flight,
+                ) = _execute_warm_model(
                     client,
                     benchmark,
                     cases,
@@ -526,11 +663,13 @@ def execute_benchmark(
                     record_trial,
                     sequence_start,
                     client_concurrency,
+                    clock,
+                    wait_for_time,
                 )
             else:
                 unload_model(client, benchmark, model_name)
-                measured_started_ns = time.monotonic_ns()
-                model_measurements = _measure_model_cases(
+                measured_started_ns = clock()
+                model_measurements, peak_in_flight = _measure_model_cases(
                     client,
                     benchmark,
                     cases,
@@ -538,15 +677,18 @@ def execute_benchmark(
                     record_trial,
                     sequence_start,
                     client_concurrency,
+                    measured_started_ns,
+                    clock,
+                    wait_for_time,
                 )
-                measured_wall_duration_ns = max(
-                    1, time.monotonic_ns() - measured_started_ns
-                )
+                measured_wall_duration_ns = max(1, clock() - measured_started_ns)
             measurements.extend(model_measurements)
             if model_wall_durations_ns is not None:
                 model_wall_durations_ns[(model_name, client_concurrency)] = (
                     measured_wall_duration_ns
                 )
+            if model_peak_in_flight is not None and peak_in_flight is not None:
+                model_peak_in_flight[(model_name, client_concurrency)] = peak_in_flight
 
     return measurements
 
@@ -596,6 +738,7 @@ def _optional_metric_statistics(
 def aggregate_performance(
     measurements: list[ModelMeasurement],
     model_wall_durations_ns: dict[tuple[str, int], int] | dict[str, int] | None = None,
+    model_peak_in_flight: dict[tuple[str, int], int] | None = None,
 ) -> list[ModelPerformanceSummary]:
     if not measurements:
         return []
@@ -620,6 +763,19 @@ def aggregate_performance(
             measured_wall_duration_ns = sum(
                 item.client_duration_ns for item in model_measurements
             )
+        offered_requests_per_second = next(
+            (
+                item.request_rate_per_second
+                for item in model_measurements
+                if item.request_rate_per_second is not None
+            ),
+            None,
+        )
+        achieved_requests_per_second = (
+            len(model_measurements) / (measured_wall_duration_ns / 1_000_000_000)
+            if measured_wall_duration_ns is not None
+            else None
+        )
         summaries.append(
             ModelPerformanceSummary(
                 model_name=model_name,
@@ -644,10 +800,15 @@ def aggregate_performance(
                     [item.output_tokens_per_second for item in model_measurements]
                 ),
                 measured_wall_duration_ns=measured_wall_duration_ns,
-                completed_trials_per_second=(
-                    len(model_measurements)
-                    / (measured_wall_duration_ns / 1_000_000_000)
-                    if measured_wall_duration_ns is not None
+                completed_trials_per_second=achieved_requests_per_second,
+                offered_requests_per_second=offered_requests_per_second,
+                achieved_requests_per_second=achieved_requests_per_second,
+                scheduling_delay_ns=_optional_metric_statistics(
+                    [item.scheduling_delay_ns for item in model_measurements]
+                ),
+                peak_in_flight_requests=(
+                    model_peak_in_flight.get((model_name, client_concurrency))
+                    if model_peak_in_flight is not None
                     else None
                 ),
             )
@@ -664,11 +825,13 @@ def run_benchmark(
     benchmark = load_benchmark(benchmark_path)
     cases = load_dataset(Path(benchmark.dataset))
     model_wall_durations_ns: dict[tuple[str, int], int] = {}
+    model_peak_in_flight: dict[tuple[str, int], int] = {}
     measurements = execute_benchmark(
         client,
         benchmark,
         cases,
         model_wall_durations_ns=model_wall_durations_ns,
+        model_peak_in_flight=model_peak_in_flight,
     )
     return BenchmarkResult(
         schema_version="1.0",
@@ -679,7 +842,7 @@ def run_benchmark(
         measurements=measurements,
         quality_summaries=aggregate_quality(measurements),
         performance_summaries=aggregate_performance(
-            measurements, model_wall_durations_ns
+            measurements, model_wall_durations_ns, model_peak_in_flight
         ),
     )
 

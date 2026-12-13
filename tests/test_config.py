@@ -91,6 +91,53 @@ def test_benchmark_spec_accepts_execution_configuration() -> None:
     assert benchmark.request_timeout_seconds == 12.5
 
 
+def test_execution_config_accepts_fixed_request_rate() -> None:
+    execution = ExecutionConfig(
+        warmup_runs=1,
+        repetitions=1,
+        mode="warm",
+        client_concurrency=3,
+        request_rate_per_second=12.5,
+    )
+
+    assert execution.client_concurrency == 3
+    assert execution.request_rate_per_second == 12.5
+
+
+@pytest.mark.parametrize("request_rate", [0, -1])
+def test_execution_config_rejects_nonpositive_request_rate(
+    request_rate: float,
+) -> None:
+    with pytest.raises(ValidationError):
+        ExecutionConfig(
+            warmup_runs=1,
+            repetitions=1,
+            mode="warm",
+            request_rate_per_second=request_rate,
+        )
+
+
+def test_execution_config_rejects_fixed_rate_for_cold_mode() -> None:
+    with pytest.raises(ValidationError, match="cold mode does not allow fixed"):
+        ExecutionConfig(
+            warmup_runs=0,
+            repetitions=1,
+            mode="cold",
+            request_rate_per_second=1,
+        )
+
+
+def test_execution_config_rejects_fixed_rate_with_concurrency_sweep() -> None:
+    with pytest.raises(ValidationError, match="concurrency sweeps"):
+        ExecutionConfig(
+            warmup_runs=1,
+            repetitions=1,
+            mode="warm",
+            client_concurrency_levels=[1, 2],
+            request_rate_per_second=1,
+        )
+
+
 @pytest.mark.parametrize("response_mode", ["buffered", "streaming"])
 def test_benchmark_spec_accepts_response_modes(response_mode: str) -> None:
     document = valid_benchmark_document()
