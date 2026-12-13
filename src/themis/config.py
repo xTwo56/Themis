@@ -29,6 +29,11 @@ class GenerationConfig(StrictModel):
     context_length: int = Field(ge=1)
 
 
+class ResourceConfig(StrictModel):
+    enabled: bool = False
+    sample_interval_seconds: float = Field(default=0.5, gt=0.0)
+
+
 class ExecutionConfig(StrictModel):
     warmup_runs: int = Field(ge=0)
     repetitions: int = Field(ge=1)
@@ -106,6 +111,7 @@ class BenchmarkSpec(StrictModel):
     dataset: str = Field(min_length=1)
     scorer: Literal["classification"]
     response_mode: Literal["buffered", "streaming"] = "buffered"
+    resources: ResourceConfig = Field(default_factory=ResourceConfig)
     ollama_base_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
     request_timeout_seconds: float = Field(default=60.0, gt=0.0)
 

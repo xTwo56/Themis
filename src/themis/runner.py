@@ -20,6 +20,13 @@ from themis.config import (
     load_benchmark,
     load_dataset,
 )
+from themis.resources import (
+    ResourcePhaseSummary,
+    ResourceRecorder,
+    ResourceSample,
+    ResourceSampler,
+    aggregate_resources,
+)
 from themis.scoring import score_classification_response
 
 
@@ -184,6 +191,7 @@ class BenchmarkResult(StrictModel):
     measurements: list[ModelMeasurement]
     quality_summaries: list[ModelQualitySummary]
     performance_summaries: list[ModelPerformanceSummary]
+    resource_summaries: list[ResourcePhaseSummary] = Field(default_factory=list)
 
     @field_validator("started_at", "ended_at")
     @classmethod
@@ -225,6 +233,17 @@ class HttpClient(Protocol):
         json: dict[str, Any],
         timeout: float,
     ) -> Any: ...
+
+
+class PhaseResourceSampler(Protocol):
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
+ResourceSamplerFactory = Callable[
+    [str, int, float | None, ResourceRecorder], PhaseResourceSampler
+]
 
 
 def create_ollama_client(benchmark: BenchmarkSpec) -> httpx.Client:
@@ -597,25 +616,39 @@ def _execute_warm_model(
     client_concurrency: int,
     monotonic_ns: Callable[[], int],
     sleep: Callable[[float], None],
+    resource_sampler_factory: ResourceSamplerFactory | None,
+    record_resource: ResourceRecorder,
 ) -> tuple[list[ModelMeasurement], int, int | None]:
     unload_model(client, benchmark, model_name)
     try:
         for _ in range(benchmark.execution.warmup_runs):
             _warm_up_model(client, benchmark, cases[0], model_name)
-        measured_started_ns = monotonic_ns()
-        measurements, peak_in_flight = _measure_model_cases(
-            client,
-            benchmark,
-            cases,
+        sampler = _start_resource_sampler(
+            resource_sampler_factory,
             model_name,
-            record_trial,
-            sequence_start,
             client_concurrency,
-            measured_started_ns,
-            monotonic_ns,
-            sleep,
+            benchmark.execution.request_rate_per_second,
+            record_resource,
         )
-        measured_wall_duration_ns = max(1, monotonic_ns() - measured_started_ns)
+        measured_started_ns = monotonic_ns()
+        try:
+            measurements, peak_in_flight = _measure_model_cases(
+                client,
+                benchmark,
+                cases,
+                model_name,
+                record_trial,
+                sequence_start,
+                client_concurrency,
+                measured_started_ns,
+                monotonic_ns,
+                sleep,
+            )
+            measured_wall_duration_ns = max(1, monotonic_ns() - measured_started_ns)
+        except BaseException:
+            _stop_resource_sampler(sampler, suppress_errors=True)
+            raise
+        _stop_resource_sampler(sampler)
     except Exception:
         # Cleanup is best-effort when benchmark work has already failed; the
         # original error is the actionable cause and must remain visible.
@@ -625,6 +658,39 @@ def _execute_warm_model(
 
     unload_model(client, benchmark, model_name)
     return measurements, measured_wall_duration_ns, peak_in_flight
+
+
+def _start_resource_sampler(
+    factory: ResourceSamplerFactory | None,
+    model_name: str,
+    client_concurrency: int,
+    request_rate_per_second: float | None,
+    recorder: ResourceRecorder,
+) -> PhaseResourceSampler | None:
+    if factory is None:
+        return None
+    sampler = factory(
+        model_name,
+        client_concurrency,
+        request_rate_per_second,
+        recorder,
+    )
+    sampler.start()
+    return sampler
+
+
+def _stop_resource_sampler(
+    sampler: PhaseResourceSampler | None,
+    *,
+    suppress_errors: bool = False,
+) -> None:
+    if sampler is None:
+        return
+    if suppress_errors:
+        with suppress(BaseException):
+            sampler.stop()
+        return
+    sampler.stop()
 
 
 def execute_benchmark(
@@ -637,10 +703,29 @@ def execute_benchmark(
     model_peak_in_flight: dict[tuple[str, int], int] | None = None,
     monotonic_ns: Callable[[], int] | None = None,
     sleep: Callable[[float], None] | None = None,
+    record_resource: ResourceRecorder | None = None,
+    resource_samples: list[ResourceSample] | None = None,
+    resource_sampler_factory: ResourceSamplerFactory | None = None,
 ) -> list[ModelMeasurement]:
     measurements: list[ModelMeasurement] = []
     clock = monotonic_ns or time.monotonic_ns
     wait_for_time = sleep or time.sleep
+    collected_resources = resource_samples if resource_samples is not None else []
+
+    def collect_resource(sample: ResourceSample) -> None:
+        collected_resources.append(sample)
+        if record_resource is not None:
+            record_resource(sample)
+
+    sampler_factory = resource_sampler_factory if benchmark.resources.enabled else None
+    if benchmark.resources.enabled and sampler_factory is None:
+        sampler_factory = lambda model, concurrency, rate, recorder: ResourceSampler(
+            model_name=model,
+            client_concurrency=concurrency,
+            request_rate_per_second=rate,
+            interval_seconds=benchmark.resources.sample_interval_seconds,
+            recorder=recorder,
+        )
 
     concurrency_levels = benchmark.execution.resolved_client_concurrency_levels
     trials_per_level = len(cases) * benchmark.execution.repetitions
@@ -665,23 +750,37 @@ def execute_benchmark(
                     client_concurrency,
                     clock,
                     wait_for_time,
+                    sampler_factory,
+                    collect_resource,
                 )
             else:
                 unload_model(client, benchmark, model_name)
-                measured_started_ns = clock()
-                model_measurements, peak_in_flight = _measure_model_cases(
-                    client,
-                    benchmark,
-                    cases,
+                sampler = _start_resource_sampler(
+                    sampler_factory,
                     model_name,
-                    record_trial,
-                    sequence_start,
                     client_concurrency,
-                    measured_started_ns,
-                    clock,
-                    wait_for_time,
+                    benchmark.execution.request_rate_per_second,
+                    collect_resource,
                 )
-                measured_wall_duration_ns = max(1, clock() - measured_started_ns)
+                measured_started_ns = clock()
+                try:
+                    model_measurements, peak_in_flight = _measure_model_cases(
+                        client,
+                        benchmark,
+                        cases,
+                        model_name,
+                        record_trial,
+                        sequence_start,
+                        client_concurrency,
+                        measured_started_ns,
+                        clock,
+                        wait_for_time,
+                    )
+                    measured_wall_duration_ns = max(1, clock() - measured_started_ns)
+                except BaseException:
+                    _stop_resource_sampler(sampler, suppress_errors=True)
+                    raise
+                _stop_resource_sampler(sampler)
             measurements.extend(model_measurements)
             if model_wall_durations_ns is not None:
                 model_wall_durations_ns[(model_name, client_concurrency)] = (
@@ -826,12 +925,14 @@ def run_benchmark(
     cases = load_dataset(Path(benchmark.dataset))
     model_wall_durations_ns: dict[tuple[str, int], int] = {}
     model_peak_in_flight: dict[tuple[str, int], int] = {}
+    resource_samples: list[ResourceSample] = []
     measurements = execute_benchmark(
         client,
         benchmark,
         cases,
         model_wall_durations_ns=model_wall_durations_ns,
         model_peak_in_flight=model_peak_in_flight,
+        resource_samples=resource_samples,
     )
     return BenchmarkResult(
         schema_version="1.0",
@@ -844,6 +945,7 @@ def run_benchmark(
         performance_summaries=aggregate_performance(
             measurements, model_wall_durations_ns, model_peak_in_flight
         ),
+        resource_summaries=aggregate_resources(resource_samples),
     )
 
 

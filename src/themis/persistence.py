@@ -18,6 +18,7 @@ from themis.config import (
     load_benchmark,
     load_dataset,
 )
+from themis.resources import ResourceSample, aggregate_resources
 from themis.runner import (
     BenchmarkResult,
     ErrorInformation,
@@ -101,6 +102,7 @@ class RunPersistence:
         self.run_directory = run_directory
         self.manifest = manifest
         self._trial_lock = Lock()
+        self._resource_lock = Lock()
 
     @property
     def manifest_path(self) -> Path:
@@ -113,6 +115,10 @@ class RunPersistence:
     @property
     def result_path(self) -> Path:
         return self.run_directory / "result.json"
+
+    @property
+    def resources_path(self) -> Path:
+        return self.run_directory / "resources.jsonl"
 
     @classmethod
     def create(
@@ -136,6 +142,16 @@ class RunPersistence:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+
+        if benchmark.resources.enabled:
+            resources_path = run_directory / "resources.jsonl"
+            descriptor = os.open(
+                resources_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+            )
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
 
         manifest = RunManifest(
             schema_version="1.0",
@@ -165,6 +181,18 @@ class RunPersistence:
                 written = os.write(descriptor, encoded)
                 if written != len(encoded):
                     raise OSError("incomplete trial record write")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+    def append_resource(self, sample: ResourceSample) -> None:
+        encoded = (sample.model_dump_json() + "\n").encode()
+        with self._resource_lock:
+            descriptor = os.open(self.resources_path, os.O_WRONLY | os.O_APPEND)
+            try:
+                written = os.write(descriptor, encoded)
+                if written != len(encoded):
+                    raise OSError("incomplete resource sample write")
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
@@ -219,6 +247,21 @@ def load_trial_records(path: Path) -> list[TrialRecord]:
     return records
 
 
+def load_resource_samples(path: Path) -> list[ResourceSample]:
+    if not path.exists():
+        return []
+    samples: list[ResourceSample] = []
+    with path.open(encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            try:
+                samples.append(ResourceSample.model_validate_json(line))
+            except (ValidationError, ValueError) as error:
+                raise ValueError(
+                    f"invalid resource sample at line {line_number}: {error}"
+                ) from error
+    return samples
+
+
 def run_persisted_benchmark(
     client: HttpClient,
     benchmark_path: Path,
@@ -240,6 +283,7 @@ def run_persisted_benchmark(
     try:
         model_wall_durations_ns: dict[tuple[str, int], int] = {}
         model_peak_in_flight: dict[tuple[str, int], int] = {}
+        resource_samples: list[ResourceSample] = []
         measurements = execute_benchmark(
             client,
             benchmark,
@@ -247,6 +291,10 @@ def run_persisted_benchmark(
             record_trial=persistence.append_trial,
             model_wall_durations_ns=model_wall_durations_ns,
             model_peak_in_flight=model_peak_in_flight,
+            record_resource=(
+                persistence.append_resource if benchmark.resources.enabled else None
+            ),
+            resource_samples=resource_samples,
         )
         result = BenchmarkResult(
             schema_version="1.0",
@@ -259,6 +307,7 @@ def run_persisted_benchmark(
             performance_summaries=aggregate_performance(
                 measurements, model_wall_durations_ns, model_peak_in_flight
             ),
+            resource_summaries=aggregate_resources(resource_samples),
         )
         persistence.write_result(result)
         result_written = True

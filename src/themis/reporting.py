@@ -11,9 +11,11 @@ from themis.config import StrictModel
 from themis.persistence import (
     RunManifest,
     atomic_write_text,
+    load_resource_samples,
     load_run_manifest,
     load_trial_records,
 )
+from themis.resources import ResourcePhaseSummary, ResourceSample, aggregate_resources
 from themis.runner import ModelMeasurement, TrialRecord
 
 
@@ -67,6 +69,7 @@ class ModelModeReport(StrictModel):
     achieved_requests_per_second: float | None = Field(default=None, ge=0.0)
     scheduling_delay_ns: DistributionStatistics | None = None
     peak_in_flight_requests: int | None = Field(default=None, ge=1)
+    resource_summary: ResourcePhaseSummary | None = None
 
     @model_validator(mode="after")
     def trial_counts_are_consistent(self) -> "ModelModeReport":
@@ -147,6 +150,7 @@ def _group_report(
     client_concurrency: int,
     records: list[TrialRecord],
     offered_requests_per_second: float | None,
+    resource_summary: ResourcePhaseSummary | None,
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
     measurements = [
@@ -237,6 +241,7 @@ def _group_report(
             if offered_requests_per_second is not None and records
             else None
         ),
+        resource_summary=resource_summary,
     )
 
 
@@ -260,9 +265,18 @@ def _peak_in_flight(records: list[TrialRecord]) -> int:
 def build_benchmark_report(
     manifest: RunManifest,
     records: list[TrialRecord],
+    resource_samples: list[ResourceSample] | None = None,
     *,
     generated_at: datetime | None = None,
 ) -> BenchmarkReport:
+    resource_summaries = {
+        (
+            summary.model_name,
+            summary.client_concurrency,
+            summary.request_rate_per_second,
+        ): summary
+        for summary in aggregate_resources(resource_samples or [])
+    }
     grouped: dict[tuple[str, str, int], list[TrialRecord]] = defaultdict(list)
     configured_mode = manifest.benchmark_spec.execution.mode
     for model_name in manifest.benchmark_spec.models:
@@ -288,6 +302,13 @@ def build_benchmark_report(
             client_concurrency,
             group_records,
             manifest.benchmark_spec.execution.request_rate_per_second,
+            resource_summaries.get(
+                (
+                    model_name,
+                    client_concurrency,
+                    manifest.benchmark_spec.execution.request_rate_per_second,
+                )
+            ),
         )
         for (
             model_name,
@@ -312,9 +333,11 @@ def generate_stored_run_report(
 ) -> BenchmarkReport:
     manifest = load_run_manifest(run_directory / "manifest.json")
     records = load_trial_records(run_directory / "trials.jsonl")
+    resource_samples = load_resource_samples(run_directory / "resources.jsonl")
     return build_benchmark_report(
         manifest,
         records,
+        resource_samples,
         generated_at=generated_at,
     )
 
@@ -366,6 +389,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         ollama = group.ollama_duration_ns
         ttft = group.ttft_ns
         scheduling_delay = group.scheduling_delay_ns
+        resources = group.resource_summary
         lines.extend(
             [
                 "",
@@ -431,6 +455,25 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     "  weighted throughput: "
                     f"prompt {_format_rate(group.prompt_tokens_per_second)}, "
                     f"output {_format_rate(group.output_tokens_per_second)}"
+                ),
+                (
+                    "  host resources: "
+                    + (
+                        "n/a"
+                        if resources is None
+                        else (
+                            f"CPU mean {resources.system_cpu_percent.mean:.1f}%, "
+                            f"peak {resources.system_cpu_percent.peak:.1f}%; "
+                            "RAM mean "
+                            f"{resources.system_ram_used_bytes.mean / 1_048_576:.1f} MiB, "
+                            "peak "
+                            f"{resources.system_ram_used_bytes.peak / 1_048_576:.1f} MiB; "
+                            "Themis RSS mean "
+                            f"{resources.process_rss_bytes.mean / 1_048_576:.1f} MiB, "
+                            "peak "
+                            f"{resources.process_rss_bytes.peak / 1_048_576:.1f} MiB"
+                        )
+                    )
                 ),
             ]
         )

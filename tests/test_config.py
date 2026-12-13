@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from themis.config import (
     BenchmarkSpec,
     ExecutionConfig,
+    ResourceConfig,
     load_benchmark,
     load_dataset,
 )
@@ -136,6 +137,23 @@ def test_execution_config_rejects_fixed_rate_with_concurrency_sweep() -> None:
             client_concurrency_levels=[1, 2],
             request_rate_per_second=1,
         )
+
+
+def test_resource_config_defaults_to_disabled() -> None:
+    benchmark = BenchmarkSpec.model_validate(valid_benchmark_document())
+
+    assert benchmark.resources == ResourceConfig(
+        enabled=False,
+        sample_interval_seconds=0.5,
+    )
+
+
+@pytest.mark.parametrize("sample_interval", [0, -0.1])
+def test_resource_config_rejects_nonpositive_interval(
+    sample_interval: float,
+) -> None:
+    with pytest.raises(ValidationError):
+        ResourceConfig(enabled=True, sample_interval_seconds=sample_interval)
 
 
 @pytest.mark.parametrize("response_mode", ["buffered", "streaming"])
