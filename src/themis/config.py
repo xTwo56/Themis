@@ -32,6 +32,7 @@ class GenerationConfig(StrictModel):
 class ResourceConfig(StrictModel):
     enabled: bool = False
     sample_interval_seconds: float = Field(default=0.5, gt=0.0)
+    gpu_provider: Literal["none", "auto", "nvidia", "amd"] = "none"
 
 
 class ExecutionConfig(StrictModel):

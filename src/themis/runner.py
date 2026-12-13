@@ -21,11 +21,17 @@ from themis.config import (
     load_dataset,
 )
 from themis.resources import (
+    GPU_COMMAND_TIMEOUT_SECONDS,
+    CommandRunner,
+    GpuCollector,
     ResourcePhaseSummary,
     ResourceRecorder,
     ResourceSample,
     ResourceSampler,
+    ToolFinder,
     aggregate_resources,
+    resolve_gpu_collector,
+    run_gpu_command,
 )
 from themis.scoring import score_classification_response
 
@@ -706,6 +712,10 @@ def execute_benchmark(
     record_resource: ResourceRecorder | None = None,
     resource_samples: list[ResourceSample] | None = None,
     resource_sampler_factory: ResourceSamplerFactory | None = None,
+    gpu_collector: GpuCollector | None = None,
+    gpu_command_runner: CommandRunner = run_gpu_command,
+    gpu_tool_finder: ToolFinder | None = None,
+    gpu_command_timeout_seconds: float = GPU_COMMAND_TIMEOUT_SECONDS,
 ) -> list[ModelMeasurement]:
     measurements: list[ModelMeasurement] = []
     clock = monotonic_ns or time.monotonic_ns
@@ -717,6 +727,19 @@ def execute_benchmark(
         if record_resource is not None:
             record_resource(sample)
 
+    selected_gpu_collector = gpu_collector
+    if benchmark.resources.enabled and selected_gpu_collector is None:
+        gpu_resolver_options: dict[str, Any] = {
+            "command_runner": gpu_command_runner,
+            "timeout_seconds": gpu_command_timeout_seconds,
+        }
+        if gpu_tool_finder is not None:
+            gpu_resolver_options["tool_finder"] = gpu_tool_finder
+        selected_gpu_collector = resolve_gpu_collector(
+            benchmark.resources.gpu_provider,
+            **gpu_resolver_options,
+        )
+
     sampler_factory = resource_sampler_factory if benchmark.resources.enabled else None
     if benchmark.resources.enabled and sampler_factory is None:
         sampler_factory = lambda model, concurrency, rate, recorder: ResourceSampler(
@@ -725,6 +748,7 @@ def execute_benchmark(
             request_rate_per_second=rate,
             interval_seconds=benchmark.resources.sample_interval_seconds,
             recorder=recorder,
+            gpu_collector=selected_gpu_collector,
         )
 
     concurrency_levels = benchmark.execution.resolved_client_concurrency_levels

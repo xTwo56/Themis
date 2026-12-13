@@ -390,6 +390,19 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         ttft = group.ttft_ns
         scheduling_delay = group.scheduling_delay_ns
         resources = group.resource_summary
+        gpu_lines = []
+        if resources is not None:
+            gpu_lines = [
+                (
+                    f"  GPU {device.device_id} ({device.name}): utilization mean "
+                    f"{device.utilization_percent.mean:.1f}%, peak "
+                    f"{device.utilization_percent.peak:.1f}%; VRAM used mean "
+                    f"{device.vram_used_bytes.mean / 1_048_576:.1f} MiB, peak "
+                    f"{device.vram_used_bytes.peak / 1_048_576:.1f} MiB; total "
+                    f"{device.vram_total_bytes.peak / 1_048_576:.1f} MiB"
+                )
+                for device in resources.gpu_devices
+            ]
         lines.extend(
             [
                 "",
@@ -477,4 +490,5 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                 ),
             ]
         )
+        lines.extend(gpu_lines)
     return "\n".join(lines)
