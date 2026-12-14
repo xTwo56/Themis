@@ -36,7 +36,7 @@ from themis.resources import (
     resolve_gpu_collector,
     run_gpu_command,
 )
-from themis.scoring import score_classification_response
+from themis.scoring import Scorer, create_scorer
 
 
 # measures individual case for a model
@@ -321,14 +321,17 @@ def run_model(
     request_rate_per_second: float | None = None,
     scheduled_offset_ns: int | None = None,
     scheduling_delay_ns: int | None = None,
+    scorer: Scorer | None = None,
 ) -> ModelMeasurement:
     validate_backend_capabilities(backend, benchmark)
+    selected_scorer = scorer or create_scorer(benchmark.scorer)
     started_at = datetime.now(UTC)
     try:
         response, client_duration_ns, ttft_ns = _request_model(
             backend, benchmark, case, model_name
         )
         response_text = response.text
+        score_result = selected_scorer.score(response_text, case.expected)
         measurement = ModelMeasurement(
             model_name=model_name,
             case_id=case.id,
@@ -339,7 +342,7 @@ def run_model(
             scheduled_offset_ns=scheduled_offset_ns,
             scheduling_delay_ns=scheduling_delay_ns,
             response_text=response_text,
-            is_correct=score_classification_response(response_text, case.expected),
+            is_correct=score_result.passed,
             client_duration_ns=client_duration_ns,
             ttft_ns=ttft_ns,
             ollama_duration_ns=response.backend_duration_ns,
@@ -419,6 +422,7 @@ def _measure_model_cases(
     measured_started_ns: int,
     monotonic_ns: Callable[[], int],
     sleep: Callable[[float], None],
+    scorer: Scorer,
 ) -> tuple[list[ModelMeasurement], int | None]:
     jobs: list[tuple[int, BenchmarkCase, int]] = []
     sequence_index = sequence_start
@@ -438,6 +442,7 @@ def _measure_model_cases(
             measured_started_ns,
             monotonic_ns,
             sleep,
+            scorer,
         )
 
     if client_concurrency == 1:
@@ -453,6 +458,7 @@ def _measure_model_cases(
                     record_trial,
                     job_sequence,
                     client_concurrency,
+                    scorer=scorer,
                 )
             )
         return measurements, None
@@ -475,6 +481,7 @@ def _measure_model_cases(
                 synchronized_recorder,
                 job_sequence,
                 client_concurrency,
+                scorer=scorer,
             )
             for job_sequence, case, repetition in jobs
         ]
@@ -491,6 +498,7 @@ def _measure_rate_limited_jobs(
     measured_started_ns: int,
     monotonic_ns: Callable[[], int],
     sleep: Callable[[float], None],
+    scorer: Scorer,
 ) -> tuple[list[ModelMeasurement], int]:
     request_rate = benchmark.execution.request_rate_per_second
     if request_rate is None:
@@ -532,6 +540,7 @@ def _measure_rate_limited_jobs(
                 request_rate,
                 scheduled_offset_ns,
                 scheduling_delay_ns,
+                scorer,
             )
             futures.append(future)
             pending.add(future)
@@ -552,6 +561,7 @@ def _execute_warm_model(
     sleep: Callable[[float], None],
     resource_sampler_factory: ResourceSamplerFactory | None,
     record_resource: ResourceRecorder,
+    scorer: Scorer,
 ) -> tuple[list[ModelMeasurement], int, int | None]:
     if backend.capabilities.unload:
         backend.unload(model_name)
@@ -578,6 +588,7 @@ def _execute_warm_model(
                 measured_started_ns,
                 monotonic_ns,
                 sleep,
+                scorer,
             )
             measured_wall_duration_ns = max(1, monotonic_ns() - measured_started_ns)
         except BaseException:
@@ -647,8 +658,10 @@ def execute_benchmark(
     gpu_command_runner: CommandRunner = run_gpu_command,
     gpu_tool_finder: ToolFinder | None = None,
     gpu_command_timeout_seconds: float = GPU_COMMAND_TIMEOUT_SECONDS,
+    scorer: Scorer | None = None,
 ) -> list[ModelMeasurement]:
     validate_backend_capabilities(backend, benchmark)
+    selected_scorer = scorer or create_scorer(benchmark.scorer)
     measurements: list[ModelMeasurement] = []
     clock = monotonic_ns or time.monotonic_ns
     wait_for_time = sleep or time.sleep
@@ -708,6 +721,7 @@ def execute_benchmark(
                     wait_for_time,
                     sampler_factory,
                     collect_resource,
+                    selected_scorer,
                 )
             else:
                 backend.unload(model_name)
@@ -731,6 +745,7 @@ def execute_benchmark(
                         measured_started_ns,
                         clock,
                         wait_for_time,
+                        selected_scorer,
                     )
                     measured_wall_duration_ns = max(1, clock() - measured_started_ns)
                 except BaseException:
