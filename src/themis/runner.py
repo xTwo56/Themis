@@ -45,6 +45,7 @@ class ModelMeasurement(StrictModel):
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
     sequence_index: int = Field(default=1, ge=1)
+    execution_segment_id: str = Field(default="initial", min_length=1)
     client_concurrency: int | None = Field(default=None, ge=1)
     request_rate_per_second: float | None = Field(default=None, gt=0.0)
     scheduled_offset_ns: int | None = Field(default=None, ge=0)
@@ -106,6 +107,7 @@ class TrialRecord(StrictModel):
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
     sequence_index: int = Field(default=1, ge=1)
+    execution_segment_id: str = Field(default="initial", min_length=1)
     client_concurrency: int | None = Field(default=None, ge=1)
     request_rate_per_second: float | None = Field(default=None, gt=0.0)
     scheduled_offset_ns: int | None = Field(default=None, ge=0)
@@ -145,6 +147,7 @@ class TrialRecord(StrictModel):
                 or self.measurement.case_id != self.case_id
                 or self.measurement.repetition != self.repetition
                 or self.measurement.sequence_index != self.sequence_index
+                or self.measurement.execution_segment_id != self.execution_segment_id
                 or self.measurement.client_concurrency != self.client_concurrency
                 or self.measurement.request_rate_per_second
                 != self.request_rate_per_second
@@ -333,6 +336,7 @@ def run_model(
     scheduled_offset_ns: int | None = None,
     scheduling_delay_ns: int | None = None,
     scorer: Scorer | None = None,
+    execution_segment_id: str = "initial",
 ) -> ModelMeasurement:
     validate_backend_capabilities(backend, benchmark)
     selected_scorer = scorer or create_scorer(
@@ -351,6 +355,7 @@ def run_model(
             case_id=case.id,
             repetition=repetition,
             sequence_index=sequence_index,
+            execution_segment_id=execution_segment_id,
             client_concurrency=client_concurrency,
             request_rate_per_second=request_rate_per_second,
             scheduled_offset_ns=scheduled_offset_ns,
@@ -378,6 +383,7 @@ def run_model(
                 case_id=case.id,
                 repetition=repetition,
                 sequence_index=sequence_index,
+                execution_segment_id=execution_segment_id,
                 client_concurrency=client_concurrency,
                 request_rate_per_second=request_rate_per_second,
                 scheduled_offset_ns=scheduled_offset_ns,
@@ -404,6 +410,7 @@ def run_model(
                 case_id=case.id,
                 repetition=repetition,
                 sequence_index=sequence_index,
+                execution_segment_id=execution_segment_id,
                 client_concurrency=client_concurrency,
                 request_rate_per_second=request_rate_per_second,
                 scheduled_offset_ns=scheduled_offset_ns,
@@ -440,6 +447,8 @@ def _measure_model_cases(
     monotonic_ns: Callable[[], int],
     sleep: Callable[[float], None],
     scorer: Scorer,
+    included_sequence_indices: set[int] | None,
+    execution_segment_id: str,
 ) -> tuple[list[ModelMeasurement], int | None]:
     jobs: list[tuple[int, BenchmarkCase, int]] = []
     sequence_index = sequence_start
@@ -447,6 +456,8 @@ def _measure_model_cases(
         for repetition in range(1, benchmark.execution.repetitions + 1):
             jobs.append((sequence_index, case, repetition))
             sequence_index += 1
+    if included_sequence_indices is not None:
+        jobs = [job for job in jobs if job[0] in included_sequence_indices]
 
     if benchmark.execution.request_rate_per_second is not None:
         return _measure_rate_limited_jobs(
@@ -460,6 +471,7 @@ def _measure_model_cases(
             monotonic_ns,
             sleep,
             scorer,
+            execution_segment_id,
         )
 
     if client_concurrency == 1:
@@ -476,6 +488,7 @@ def _measure_model_cases(
                     job_sequence,
                     client_concurrency,
                     scorer=scorer,
+                    execution_segment_id=execution_segment_id,
                 )
             )
         return measurements, None
@@ -499,6 +512,7 @@ def _measure_model_cases(
                 job_sequence,
                 client_concurrency,
                 scorer=scorer,
+                execution_segment_id=execution_segment_id,
             )
             for job_sequence, case, repetition in jobs
         ]
@@ -516,6 +530,7 @@ def _measure_rate_limited_jobs(
     monotonic_ns: Callable[[], int],
     sleep: Callable[[float], None],
     scorer: Scorer,
+    execution_segment_id: str,
 ) -> tuple[list[ModelMeasurement], int]:
     request_rate = benchmark.execution.request_rate_per_second
     if request_rate is None:
@@ -558,6 +573,7 @@ def _measure_rate_limited_jobs(
                 scheduled_offset_ns,
                 scheduling_delay_ns,
                 scorer,
+                execution_segment_id,
             )
             futures.append(future)
             pending.add(future)
@@ -579,6 +595,8 @@ def _execute_warm_model(
     resource_sampler_factory: ResourceSamplerFactory | None,
     record_resource: ResourceRecorder,
     scorer: Scorer,
+    included_sequence_indices: set[int] | None,
+    execution_segment_id: str,
 ) -> tuple[list[ModelMeasurement], int, int | None]:
     if backend.capabilities.unload:
         backend.unload(model_name)
@@ -606,13 +624,15 @@ def _execute_warm_model(
                 monotonic_ns,
                 sleep,
                 scorer,
+                included_sequence_indices,
+                execution_segment_id,
             )
             measured_wall_duration_ns = max(1, monotonic_ns() - measured_started_ns)
         except BaseException:
             _stop_resource_sampler(sampler, suppress_errors=True)
             raise
         _stop_resource_sampler(sampler)
-    except Exception:
+    except BaseException:
         # Cleanup is best-effort when benchmark work has already failed; the
         # original error is the actionable cause and must remain visible.
         with suppress(Exception):
@@ -676,6 +696,8 @@ def execute_benchmark(
     gpu_tool_finder: ToolFinder | None = None,
     gpu_command_timeout_seconds: float = GPU_COMMAND_TIMEOUT_SECONDS,
     scorer: Scorer | None = None,
+    included_sequence_indices: set[int] | None = None,
+    execution_segment_id: str = "initial",
 ) -> list[ModelMeasurement]:
     validate_backend_capabilities(backend, benchmark)
     selected_scorer = scorer or create_scorer(
@@ -688,6 +710,9 @@ def execute_benchmark(
     collected_resources = resource_samples if resource_samples is not None else []
 
     def collect_resource(sample: ResourceSample) -> None:
+        sample = sample.model_copy(
+            update={"execution_segment_id": execution_segment_id}
+        )
         collected_resources.append(sample)
         if record_resource is not None:
             record_resource(sample)
@@ -724,6 +749,14 @@ def execute_benchmark(
         for level_index, client_concurrency in enumerate(concurrency_levels):
             plan_index = model_index * len(concurrency_levels) + level_index
             sequence_start = plan_index * trials_per_level + 1
+            phase_sequences = set(
+                range(sequence_start, sequence_start + trials_per_level)
+            )
+            if (
+                included_sequence_indices is not None
+                and not phase_sequences & included_sequence_indices
+            ):
+                continue
             if benchmark.execution.mode == "warm":
                 (
                     model_measurements,
@@ -742,6 +775,8 @@ def execute_benchmark(
                     sampler_factory,
                     collect_resource,
                     selected_scorer,
+                    included_sequence_indices,
+                    execution_segment_id,
                 )
             else:
                 backend.unload(model_name)
@@ -766,6 +801,8 @@ def execute_benchmark(
                         clock,
                         wait_for_time,
                         selected_scorer,
+                        included_sequence_indices,
+                        execution_segment_id,
                     )
                     measured_wall_duration_ns = max(1, clock() - measured_started_ns)
                 except BaseException:

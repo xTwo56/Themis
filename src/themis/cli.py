@@ -15,7 +15,11 @@ from themis.comparison import (
 from themis.config import OpenAICompatibleBackendConfig, load_benchmark
 from themis.ollama import OllamaBackend, create_ollama_client
 from themis.openai_compatible import OpenAICompatibleBackend, create_openai_client
-from themis.persistence import run_persisted_benchmark
+from themis.persistence import (
+    load_run_manifest,
+    resume_persisted_benchmark,
+    run_persisted_benchmark,
+)
 from themis.reporting import (
     export_benchmark_report,
     generate_stored_run_report,
@@ -62,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="optional comparison-policy YAML file",
     )
+    resume_parser = subparsers.add_parser(
+        "resume",
+        help="resume an interrupted stored benchmark run",
+    )
+    resume_parser.add_argument("run_directory", type=Path, help="stored run directory")
     return parser
 
 
@@ -97,6 +106,27 @@ def _report(run_directory: Path) -> str:
     return render_benchmark_report(report)
 
 
+def _resume(run_directory: Path) -> Path:
+    manifest = load_run_manifest(run_directory / "manifest.json")
+    benchmark = manifest.benchmark_spec
+    client_context: AbstractContextManager[Any]
+    if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
+        client_context = create_openai_client(benchmark)
+    else:
+        client_context = create_ollama_client(benchmark)
+    with client_context as client:
+        backend: InferenceBackend
+        if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
+            backend = OpenAICompatibleBackend(benchmark, client)
+        else:
+            backend = OllamaBackend(benchmark, client)
+        backend.health_check()
+        resume_persisted_benchmark(backend, run_directory)
+    report = generate_stored_run_report(run_directory)
+    export_benchmark_report(report, run_directory)
+    return run_directory
+
+
 def _compare(
     baseline_run: Path,
     candidate_run: Path,
@@ -115,7 +145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(_run(args.benchmark, args.output))
         elif args.command == "report":
             print(_report(args.run_directory))
-        else:
+        elif args.command == "compare":
             rendered, violated = _compare(
                 args.baseline_run,
                 args.candidate_run,
@@ -124,6 +154,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(rendered)
             if violated:
                 return 1
+        else:
+            print(_resume(args.run_directory))
     except Exception as error:  # noqa: BLE001 - CLI boundary converts failures to exits.
         print(f"themis {args.command}: {error}", file=sys.stderr)
         return 1

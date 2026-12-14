@@ -227,7 +227,13 @@ def test_malformed_stored_results_return_nonzero(
 
 @pytest.mark.parametrize(
     "arguments",
-    [["--help"], ["run", "--help"], ["report", "--help"], ["compare", "--help"]],
+    [
+        ["--help"],
+        ["run", "--help"],
+        ["report", "--help"],
+        ["compare", "--help"],
+        ["resume", "--help"],
+    ],
 )
 def test_help_exits_successfully(arguments: list[str]) -> None:
     with pytest.raises(SystemExit) as exit_info:

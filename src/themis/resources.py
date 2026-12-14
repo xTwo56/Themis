@@ -38,6 +38,7 @@ class ResourceSample(StrictModel):
     schema_version: Literal["1.0"]
     timestamp: datetime
     model_name: str = Field(min_length=1)
+    execution_segment_id: str = Field(default="initial", min_length=1)
     client_concurrency: int = Field(ge=1)
     request_rate_per_second: float | None = Field(default=None, gt=0.0)
     scope: Literal["benchmark_host"] = "benchmark_host"

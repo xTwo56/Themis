@@ -202,6 +202,28 @@ def test_fixed_rate_waits_for_each_scheduled_interval() -> None:
     assert clock.sleeps == [0.25, 0.25, 0.25, 0.25]
 
 
+def test_resumed_fixed_rate_phase_schedules_missing_trials_from_new_segment() -> None:
+    benchmark = make_benchmark(rate=2)
+    clock = FakeClock()
+
+    measurements = execute_benchmark(
+        OllamaBackend(benchmark, TimedClient(clock, 0)),
+        benchmark,
+        make_cases(),
+        monotonic_ns=clock,
+        sleep=clock.sleep,
+        included_sequence_indices={2, 3},
+        execution_segment_id="resume-2",
+    )
+
+    assert [item.sequence_index for item in measurements] == [2, 3]
+    assert [item.scheduled_offset_ns for item in measurements] == [0, 500_000_000]
+    assert [item.execution_segment_id for item in measurements] == [
+        "resume-2",
+        "resume-2",
+    ]
+
+
 def test_fixed_rate_never_exceeds_maximum_in_flight() -> None:
     benchmark = make_benchmark(rate=1_000_000_000, concurrency=2)
     client = BoundedClient(expected_concurrency=2)

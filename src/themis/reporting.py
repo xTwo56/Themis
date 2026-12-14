@@ -124,7 +124,7 @@ class ModelModeReport(StrictModel):
 class BenchmarkReport(StrictModel):
     schema_version: Literal["1.0"]
     run_id: str = Field(min_length=1)
-    run_status: Literal["running", "completed", "failed"]
+    run_status: Literal["running", "interrupted", "completed", "failed"]
     benchmark_name: str = Field(min_length=1)
     generated_at: datetime
     groups: list[ModelModeReport]
@@ -209,15 +209,24 @@ def _group_report(
         and measurement.score_details.get("timed_out") is True
         for measurement in measurements
     )
-    measured_wall_duration_ns = (
-        max(record.finished_at for record in records)
-        - min(record.started_at for record in records)
-        if records
-        else None
-    )
+    segment_records: dict[str, list[TrialRecord]] = defaultdict(list)
+    for record in records:
+        segment_records[record.execution_segment_id].append(record)
     measured_wall_ns = (
-        max(1, int(measured_wall_duration_ns.total_seconds() * 1_000_000_000))
-        if measured_wall_duration_ns is not None
+        sum(
+            max(
+                1,
+                int(
+                    (
+                        max(record.finished_at for record in phase_records)
+                        - min(record.started_at for record in phase_records)
+                    ).total_seconds()
+                    * 1_000_000_000
+                ),
+            )
+            for phase_records in segment_records.values()
+        )
+        if segment_records
         else None
     )
     achieved_requests_per_second = (

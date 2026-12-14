@@ -4,9 +4,10 @@ import secrets
 import tempfile
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Literal, Self
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
@@ -23,6 +24,8 @@ from themis.resources import ResourceSample, aggregate_resources
 from themis.runner import (
     BenchmarkResult,
     ErrorInformation,
+    ModelMeasurement,
+    ModelPerformanceSummary,
     TrialRecord,
     aggregate_performance,
     aggregate_quality,
@@ -33,7 +36,7 @@ from themis.runner import (
 class RunManifest(StrictModel):
     schema_version: Literal["1.0"]
     run_id: str = Field(min_length=1, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-    status: Literal["running", "completed", "failed"]
+    status: Literal["running", "interrupted", "completed", "failed"]
     started_at: datetime
     finished_at: datetime | None = None
     benchmark_spec: BenchmarkSpec
@@ -43,6 +46,8 @@ class RunManifest(StrictModel):
     platform_information: str = Field(min_length=1)
     ollama_version: str = Field(min_length=1)
     terminal_error: ErrorInformation | None = None
+    dataset_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    execution_segments: list["ExecutionSegment"] = Field(default_factory=list)
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -60,12 +65,64 @@ class RunManifest(StrictModel):
         if self.status == "running":
             if self.finished_at is not None or self.terminal_error is not None:
                 raise ValueError("running manifest cannot be finished")
+        elif self.status == "interrupted":
+            if self.finished_at is not None:
+                raise ValueError("interrupted manifest cannot have a run finish time")
         elif self.status == "completed":
             if self.finished_at is None or self.terminal_error is not None:
                 raise ValueError("completed manifest requires only a finish time")
         elif self.finished_at is None or self.terminal_error is None:
             raise ValueError("failed manifest requires finish time and error")
+        segment_ids = [segment.id for segment in self.execution_segments]
+        if len(segment_ids) != len(set(segment_ids)):
+            raise ValueError("execution segment IDs must be unique")
+        running_segments = [
+            segment
+            for segment in self.execution_segments
+            if segment.status == "running"
+        ]
+        if self.status == "running" and self.execution_segments:
+            if (
+                len(running_segments) != 1
+                or self.execution_segments[-1].status != "running"
+            ):
+                raise ValueError(
+                    "running manifest requires one current execution segment"
+                )
+        elif self.status != "running" and running_segments:
+            raise ValueError("only a running manifest may have a running segment")
         return self
+
+
+class ExecutionSegment(StrictModel):
+    id: str = Field(min_length=1)
+    status: Literal["running", "interrupted", "completed", "failed"]
+    started_at: datetime
+    finished_at: datetime | None = None
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def timestamps_are_utc(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (
+            value.tzinfo is None or value.utcoffset() != timedelta(0)
+        ):
+            raise ValueError("execution-segment timestamps must be UTC")
+        return value
+
+    @model_validator(mode="after")
+    def state_is_consistent(self) -> "ExecutionSegment":
+        if self.status == "running" and self.finished_at is not None:
+            raise ValueError("running execution segment cannot be finished")
+        if self.status != "running" and self.finished_at is None:
+            raise ValueError("finished execution segment requires a finish time")
+        if self.finished_at is not None and self.finished_at < self.started_at:
+            raise ValueError("execution segment cannot finish before it starts")
+        return self
+
+
+def dataset_fingerprint(dataset: BenchmarkDataset) -> str:
+    encoded = dataset.model_dump_json().encode()
+    return sha256(encoded).hexdigest()
 
 
 def generate_run_id(now: datetime | None = None) -> str:
@@ -153,21 +210,37 @@ class RunPersistence:
             finally:
                 os.close(descriptor)
 
+        dataset = BenchmarkDataset.model_validate(cases)
         manifest = RunManifest(
             schema_version="1.0",
             run_id=identifier,
             status="running",
             started_at=start,
             benchmark_spec=benchmark,
-            dataset=BenchmarkDataset.model_validate(cases),
+            dataset=dataset,
             python_version=platform.python_version(),
             operating_system=platform.system(),
             platform_information=platform.platform(),
             ollama_version=ollama_version,
+            dataset_fingerprint=dataset_fingerprint(dataset),
+            execution_segments=[
+                ExecutionSegment(
+                    id="initial",
+                    status="running",
+                    started_at=start,
+                )
+            ],
         )
         persistence = cls(run_directory, manifest)
         persistence._write_manifest(manifest)
         return persistence
+
+    @classmethod
+    def open(cls, run_directory: Path) -> "RunPersistence":
+        return cls(
+            run_directory,
+            load_run_manifest(run_directory / "manifest.json"),
+        )
 
     def _write_manifest(self, manifest: RunManifest) -> None:
         atomic_write_text(self.manifest_path, manifest.model_dump_json(indent=2))
@@ -201,12 +274,62 @@ class RunPersistence:
         atomic_write_text(self.result_path, result.model_dump_json(indent=2))
 
     def mark_completed(self, finished_at: datetime | None = None) -> None:
+        finish = finished_at or datetime.now(UTC)
         manifest = RunManifest.model_validate(
             {
                 **self.manifest.model_dump(),
                 "status": "completed",
-                "finished_at": finished_at or datetime.now(UTC),
+                "finished_at": finish,
                 "terminal_error": None,
+                "execution_segments": self._finish_current_segment("completed", finish),
+            }
+        )
+        self._write_manifest(manifest)
+
+    def mark_interrupted(
+        self,
+        error: BaseException | None = None,
+        interrupted_at: datetime | None = None,
+    ) -> None:
+        finish = interrupted_at or datetime.now(UTC)
+        manifest = RunManifest.model_validate(
+            {
+                **self.manifest.model_dump(),
+                "status": "interrupted",
+                "finished_at": None,
+                "terminal_error": (
+                    ErrorInformation(
+                        error_type=type(error).__name__,
+                        message=str(error),
+                    )
+                    if error is not None
+                    else None
+                ),
+                "execution_segments": self._finish_current_segment(
+                    "interrupted", finish
+                ),
+            }
+        )
+        self._write_manifest(manifest)
+
+    def mark_running(
+        self,
+        segment_id: str,
+        started_at: datetime | None = None,
+    ) -> None:
+        if self.manifest.status != "interrupted":
+            raise ValueError("only interrupted runs can be resumed")
+        start = started_at or datetime.now(UTC)
+        manifest = RunManifest.model_validate(
+            {
+                **self.manifest.model_dump(),
+                "status": "running",
+                "finished_at": None,
+                "terminal_error": None,
+                "execution_segments": [
+                    *self.manifest.execution_segments,
+                    ExecutionSegment(id=segment_id, status="running", started_at=start),
+                ],
             }
         )
         self._write_manifest(manifest)
@@ -216,18 +339,35 @@ class RunPersistence:
         error: Exception,
         finished_at: datetime | None = None,
     ) -> None:
+        finish = finished_at or datetime.now(UTC)
         manifest = RunManifest.model_validate(
             {
                 **self.manifest.model_dump(),
                 "status": "failed",
-                "finished_at": finished_at or datetime.now(UTC),
+                "finished_at": finish,
                 "terminal_error": ErrorInformation(
                     error_type=type(error).__name__,
                     message=str(error),
                 ),
+                "execution_segments": self._finish_current_segment("failed", finish),
             }
         )
         self._write_manifest(manifest)
+
+    def _finish_current_segment(
+        self,
+        status: Literal["interrupted", "completed", "failed"],
+        finished_at: datetime,
+    ) -> list[ExecutionSegment]:
+        segments = list(self.manifest.execution_segments)
+        if not segments:
+            return segments
+        if segments[-1].status != "running":
+            return segments
+        segments[-1] = segments[-1].model_copy(
+            update={"status": status, "finished_at": finished_at}
+        )
+        return segments
 
 
 def load_run_manifest(path: Path) -> RunManifest:
@@ -260,6 +400,307 @@ def load_resource_samples(path: Path) -> list[ResourceSample]:
                     f"invalid resource sample at line {line_number}: {error}"
                 ) from error
     return samples
+
+
+class ResumeLock:
+    def __init__(self, run_directory: Path) -> None:
+        self.path = run_directory / ".resume.lock"
+        self._descriptor: int | None = None
+
+    def __enter__(self) -> Self:
+        try:
+            self._descriptor = os.open(
+                self.path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o644,
+            )
+        except FileExistsError as error:
+            raise RuntimeError("another resume operation holds the run lock") from error
+        os.write(self._descriptor, f"{os.getpid()}\n".encode())
+        os.fsync(self._descriptor)
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
+        with suppress(FileNotFoundError):
+            self.path.unlink()
+
+
+TrialPlanIdentity = tuple[str, str, int, int, float | None, str]
+
+
+def reconstruct_trial_plan(manifest: RunManifest) -> dict[int, TrialPlanIdentity]:
+    plan: dict[int, TrialPlanIdentity] = {}
+    cases = manifest.dataset.root
+    benchmark = manifest.benchmark_spec
+    concurrency_levels = benchmark.execution.resolved_client_concurrency_levels
+    trials_per_level = len(cases) * benchmark.execution.repetitions
+    for model_index, model_name in enumerate(benchmark.models):
+        for level_index, concurrency in enumerate(concurrency_levels):
+            sequence = (
+                model_index * len(concurrency_levels) + level_index
+            ) * trials_per_level + 1
+            for case in cases:
+                for repetition in range(1, benchmark.execution.repetitions + 1):
+                    plan[sequence] = (
+                        model_name,
+                        case.id,
+                        repetition,
+                        concurrency,
+                        benchmark.execution.request_rate_per_second,
+                        benchmark.execution.mode,
+                    )
+                    sequence += 1
+    return plan
+
+
+def validate_resume_artifacts(
+    manifest: RunManifest,
+    records: list[TrialRecord],
+    resources: list[ResourceSample],
+) -> set[int]:
+    expected_fingerprint = dataset_fingerprint(manifest.dataset)
+    if manifest.dataset_fingerprint not in (None, expected_fingerprint):
+        raise ValueError("persisted dataset fingerprint does not match the manifest")
+    dataset_path = Path(manifest.benchmark_spec.dataset)
+    if dataset_path.exists():
+        current_dataset = BenchmarkDataset.model_validate(
+            load_dataset(dataset_path, manifest.benchmark_spec.scorer)
+        )
+        if dataset_fingerprint(current_dataset) != expected_fingerprint:
+            raise ValueError("configured dataset fingerprint has changed")
+
+    plan = reconstruct_trial_plan(manifest)
+    completed: set[int] = set()
+    known_segments = {segment.id for segment in manifest.execution_segments} or {
+        "initial"
+    }
+    expected_scorer = {
+        "classification": "exact_match",
+        "numeric_tolerance": "numeric_tolerance",
+        "regex": "regex",
+    }[
+        manifest.benchmark_spec.scorer
+        if isinstance(manifest.benchmark_spec.scorer, str)
+        else manifest.benchmark_spec.scorer.type
+    ]
+    for record in records:
+        if record.sequence_index in completed:
+            raise ValueError(
+                f"duplicate trial identity for sequence {record.sequence_index}"
+            )
+        expected = plan.get(record.sequence_index)
+        actual = (
+            record.model_name,
+            record.case_id,
+            record.repetition,
+            record.client_concurrency or 1,
+            record.request_rate_per_second,
+            record.execution_mode,
+        )
+        if expected is None:
+            raise ValueError(
+                f"unknown trial identity at sequence {record.sequence_index}"
+            )
+        if actual != expected:
+            raise ValueError(
+                f"conflicting trial identity at sequence {record.sequence_index}"
+            )
+        if record.execution_segment_id not in known_segments:
+            raise ValueError("trial references an unknown execution segment")
+        if (
+            record.measurement is not None
+            and record.measurement.scorer_identity.name != expected_scorer
+        ):
+            raise ValueError("trial scorer is incompatible with the manifest")
+        completed.add(record.sequence_index)
+    for sample in resources:
+        if sample.execution_segment_id not in known_segments:
+            raise ValueError("resource sample references an unknown execution segment")
+    return completed
+
+
+def _segmented_wall_durations(
+    records: list[TrialRecord],
+) -> dict[tuple[str, int], int]:
+    grouped: dict[tuple[str, int, str], list[TrialRecord]] = {}
+    for record in records:
+        grouped.setdefault(
+            (
+                record.model_name,
+                record.client_concurrency or 1,
+                record.execution_segment_id,
+            ),
+            [],
+        ).append(record)
+    durations: dict[tuple[str, int], int] = {}
+    for (model_name, concurrency, _), segment_records in grouped.items():
+        duration = max(
+            1,
+            int(
+                (
+                    max(record.finished_at for record in segment_records)
+                    - min(record.started_at for record in segment_records)
+                ).total_seconds()
+                * 1_000_000_000
+            ),
+        )
+        key = (model_name, concurrency)
+        durations[key] = durations.get(key, 0) + duration
+    return durations
+
+
+def _peak_in_flight_by_phase(
+    records: list[TrialRecord],
+) -> dict[tuple[str, int], int]:
+    grouped: dict[tuple[str, int, str], list[TrialRecord]] = {}
+    for record in records:
+        grouped.setdefault(
+            (
+                record.model_name,
+                record.client_concurrency or 1,
+                record.execution_segment_id,
+            ),
+            [],
+        ).append(record)
+    peaks: dict[tuple[str, int], int] = {}
+    for (model_name, concurrency, _), segment_records in grouped.items():
+        events = [
+            event
+            for record in segment_records
+            for event in ((record.started_at, 1), (record.finished_at, -1))
+        ]
+        events.sort(key=lambda event: (event[0], -event[1]))
+        active = 0
+        peak = 0
+        for _, delta in events:
+            active += delta
+            peak = max(peak, active)
+        key = (model_name, concurrency)
+        peaks[key] = max(peaks.get(key, 0), peak)
+    return peaks
+
+
+def _resumed_performance_summaries(
+    measurements: list[ModelMeasurement],
+    records: list[TrialRecord],
+) -> list[ModelPerformanceSummary]:
+    walls = _segmented_wall_durations(records)
+    summaries = aggregate_performance(
+        measurements,
+        walls,
+        _peak_in_flight_by_phase(records),
+    )
+    record_groups: dict[tuple[str, int], list[TrialRecord]] = {}
+    for record in records:
+        record_groups.setdefault(
+            (record.model_name, record.client_concurrency or 1), []
+        ).append(record)
+    return [
+        summary.model_copy(
+            update={
+                "measured_run_count": len(
+                    record_groups[(summary.model_name, summary.client_concurrency)]
+                ),
+                "failed_run_count": sum(
+                    record.status == "failed"
+                    for record in record_groups[
+                        (summary.model_name, summary.client_concurrency)
+                    ]
+                ),
+                "failure_rate": sum(
+                    record.status == "failed"
+                    for record in record_groups[
+                        (summary.model_name, summary.client_concurrency)
+                    ]
+                )
+                / len(record_groups[(summary.model_name, summary.client_concurrency)]),
+                "completed_trials_per_second": len(
+                    record_groups[(summary.model_name, summary.client_concurrency)]
+                )
+                / (summary.measured_wall_duration_ns / 1_000_000_000),
+                "achieved_requests_per_second": len(
+                    record_groups[(summary.model_name, summary.client_concurrency)]
+                )
+                / (summary.measured_wall_duration_ns / 1_000_000_000),
+            }
+        )
+        for summary in summaries
+    ]
+
+
+def resume_persisted_benchmark(
+    backend: InferenceBackend,
+    run_directory: Path,
+) -> BenchmarkResult:
+    with ResumeLock(run_directory):
+        persistence = RunPersistence.open(run_directory)
+        manifest = persistence.manifest
+        if manifest.status != "interrupted":
+            raise ValueError(
+                f"run status {manifest.status!r} is not resumable; expected 'interrupted'"
+            )
+        expected_backend = manifest.benchmark_spec.backend.type
+        if backend.identity.name != expected_backend:
+            raise ValueError("inference backend is incompatible with the stored run")
+        records = load_trial_records(persistence.trials_path)
+        resources = load_resource_samples(persistence.resources_path)
+        completed = validate_resume_artifacts(manifest, records, resources)
+        plan = reconstruct_trial_plan(manifest)
+        missing = set(plan) - completed
+        segment_id = f"resume-{len(manifest.execution_segments) + 1}"
+        persistence.mark_running(segment_id)
+        try:
+            execute_benchmark(
+                backend,
+                manifest.benchmark_spec,
+                manifest.dataset.root,
+                record_trial=persistence.append_trial,
+                record_resource=(
+                    persistence.append_resource
+                    if manifest.benchmark_spec.resources.enabled
+                    else None
+                ),
+                included_sequence_indices=missing,
+                execution_segment_id=segment_id,
+            )
+            all_records = load_trial_records(persistence.trials_path)
+            all_resources = load_resource_samples(persistence.resources_path)
+            validate_resume_artifacts(persistence.manifest, all_records, all_resources)
+            measurements = sorted(
+                [
+                    record.measurement
+                    for record in all_records
+                    if record.measurement is not None
+                ],
+                key=lambda measurement: measurement.sequence_index,
+            )
+            result = BenchmarkResult(
+                schema_version="1.0",
+                started_at=manifest.started_at,
+                ended_at=datetime.now(UTC),
+                benchmark_spec=manifest.benchmark_spec,
+                cases=manifest.dataset.root,
+                measurements=measurements,
+                quality_summaries=aggregate_quality(measurements),
+                performance_summaries=_resumed_performance_summaries(
+                    measurements, all_records
+                ),
+                resource_summaries=aggregate_resources(all_resources),
+            )
+            persistence.write_result(result)
+            persistence.mark_completed(result.ended_at)
+            return result
+        except Exception as error:
+            with suppress(Exception):
+                persistence.mark_failed(error)
+            raise
+        except BaseException as error:
+            with suppress(Exception):
+                persistence.mark_interrupted(error)
+            raise
 
 
 def run_persisted_benchmark(
@@ -295,6 +736,7 @@ def run_persisted_benchmark(
                 persistence.append_resource if benchmark.resources.enabled else None
             ),
             resource_samples=resource_samples,
+            execution_segment_id="initial",
         )
         result = BenchmarkResult(
             schema_version="1.0",
@@ -318,6 +760,13 @@ def run_persisted_benchmark(
                 persistence.result_path.unlink()
         with suppress(Exception):
             persistence.mark_failed(error)
+        raise
+    except BaseException as error:
+        if result_written:
+            with suppress(FileNotFoundError):
+                persistence.result_path.unlink()
+        with suppress(Exception):
+            persistence.mark_interrupted(error)
         raise
 
     return result, persistence.run_directory

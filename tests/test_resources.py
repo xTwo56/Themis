@@ -201,10 +201,12 @@ def test_monitoring_tags_fixed_rate_and_stops_after_failure() -> None:
             resource_sampler_factory=lambda model, concurrency, rate, recorder: (
                 FakeSampler(events, model, concurrency, rate, recorder)
             ),
+            execution_segment_id="resume-2",
         )
 
     assert len(samples) == 1
     assert samples[0].request_rate_per_second == 5
+    assert samples[0].execution_segment_id == "resume-2"
     assert events == [
         ("model-a", "unload"),
         ("model-a", "warmup"),
