@@ -50,6 +50,7 @@ class ClassificationStatistics(StrictModel):
 class ScoringStatistics(StrictModel):
     scorer_identity: ScorerIdentity
     scorer_config: ScorerConfig | None = None
+    mean_score: float | None = None
     passed_count: int = Field(ge=0)
     evaluated_count: int = Field(ge=0)
     pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -245,6 +246,13 @@ def _group_report(
             ScoringStatistics(
                 scorer_identity=measurements[0].scorer_identity,
                 scorer_config=scorer_config,
+                mean_score=mean(
+                    measurement.score
+                    for measurement in measurements
+                    if measurement.score is not None
+                )
+                if any(measurement.score is not None for measurement in measurements)
+                else None,
                 passed_count=correct_count,
                 evaluated_count=evaluated_count,
                 pass_rate=(

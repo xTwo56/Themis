@@ -6,6 +6,12 @@ from pathlib import Path
 from typing import Any
 
 from themis.backend import InferenceBackend
+from themis.comparison import (
+    compare_stored_runs,
+    export_comparison,
+    load_comparison_policy,
+    render_comparison,
+)
 from themis.config import OpenAICompatibleBackendConfig, load_benchmark
 from themis.ollama import OllamaBackend, create_ollama_client
 from themis.openai_compatible import OpenAICompatibleBackend, create_openai_client
@@ -41,6 +47,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="regenerate a report from a stored run",
     )
     report_parser.add_argument("run_directory", type=Path, help="stored run directory")
+    compare_parser = subparsers.add_parser(
+        "compare",
+        help="compare a candidate run with a stored baseline",
+    )
+    compare_parser.add_argument(
+        "baseline_run", type=Path, help="baseline run directory"
+    )
+    compare_parser.add_argument(
+        "candidate_run", type=Path, help="candidate run directory"
+    )
+    compare_parser.add_argument(
+        "--policy",
+        type=Path,
+        help="optional comparison-policy YAML file",
+    )
     return parser
 
 
@@ -76,13 +97,33 @@ def _report(run_directory: Path) -> str:
     return render_benchmark_report(report)
 
 
+def _compare(
+    baseline_run: Path,
+    candidate_run: Path,
+    policy_path: Path | None,
+) -> tuple[str, bool]:
+    policy = load_comparison_policy(policy_path) if policy_path is not None else None
+    comparison = compare_stored_runs(baseline_run, candidate_run, policy)
+    export_comparison(comparison)
+    return render_comparison(comparison), comparison.status == "failed"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "run":
             print(_run(args.benchmark, args.output))
-        else:
+        elif args.command == "report":
             print(_report(args.run_directory))
+        else:
+            rendered, violated = _compare(
+                args.baseline_run,
+                args.candidate_run,
+                args.policy,
+            )
+            print(rendered)
+            if violated:
+                return 1
     except Exception as error:  # noqa: BLE001 - CLI boundary converts failures to exits.
         print(f"themis {args.command}: {error}", file=sys.stderr)
         return 1
