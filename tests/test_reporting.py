@@ -13,6 +13,7 @@ from themis.reporting import (
     generate_stored_run_report,
 )
 from themis.runner import ErrorInformation, ModelMeasurement, TrialRecord
+from themis.scoring import ScorerIdentity
 
 
 def make_benchmark() -> BenchmarkSpec:
@@ -203,6 +204,87 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_b.prompt_tokens_per_second is None
     assert model_b.output_tokens_per_second is None
     assert model_b.ttft_ns is None
+
+
+def test_report_calculates_numeric_pass_rate_and_parsed_error_statistics(
+    tmp_path: Path,
+) -> None:
+    document = make_benchmark().model_dump()
+    document["scorer"] = {
+        "type": "numeric_tolerance",
+        "absolute_tolerance": 0.2,
+        "relative_tolerance": 0.0,
+    }
+    benchmark = BenchmarkSpec.model_validate(document)
+    store = RunPersistence.create(
+        tmp_path,
+        benchmark,
+        [BenchmarkCase(id="case-one", input="value", expected=10.0)],
+        "0.12.0",
+        run_id="numeric-report",
+    )
+
+    def numeric_measurement(
+        response: str,
+        *,
+        passed: bool,
+        absolute_error: float | None,
+        parse_error: str | None,
+    ) -> ModelMeasurement:
+        return ModelMeasurement(
+            model_name="model-a",
+            case_id="case-one",
+            repetition=1,
+            response_text=response,
+            is_correct=passed,
+            score=1.0 if passed else 0.0,
+            scorer_identity=ScorerIdentity(name="numeric_tolerance", version="1"),
+            score_details={
+                "parsed_value": None if absolute_error is None else float(response),
+                "expected_value": 10.0,
+                "absolute_error": absolute_error,
+                "effective_tolerance": None if absolute_error is None else 0.2,
+                "parse_error": parse_error,
+            },
+            client_duration_ns=10,
+            raw_response={"response": response},
+        )
+
+    records = [
+        make_record(
+            "model-a",
+            measurement=numeric_measurement(
+                "10.1", passed=True, absolute_error=0.1, parse_error=None
+            ),
+        ),
+        make_record(
+            "model-a",
+            measurement=numeric_measurement(
+                "10.3", passed=False, absolute_error=0.3, parse_error=None
+            ),
+        ),
+        make_record(
+            "model-a",
+            measurement=numeric_measurement(
+                "verbose", passed=False, absolute_error=None, parse_error="not a number"
+            ),
+        ),
+    ]
+    for record in records:
+        store.append_trial(record)
+
+    report = generate_stored_run_report(store.run_directory)
+    round_trip = BenchmarkReport.model_validate_json(report.model_dump_json())
+    scoring = round_trip.groups[0].scoring
+
+    assert scoring is not None
+    assert scoring.scorer_identity.name == "numeric_tolerance"
+    assert scoring.passed_count == 1
+    assert scoring.evaluated_count == 3
+    assert scoring.pass_rate == 1 / 3
+    assert scoring.parsed_response_count == 2
+    assert scoring.mean_absolute_error == 0.2
+    assert scoring.median_absolute_error == 0.2
 
 
 def test_report_groups_by_model_and_execution_mode(tmp_path: Path) -> None:

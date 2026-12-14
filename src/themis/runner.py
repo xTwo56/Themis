@@ -36,7 +36,7 @@ from themis.resources import (
     resolve_gpu_collector,
     run_gpu_command,
 )
-from themis.scoring import Scorer, create_scorer
+from themis.scoring import Scorer, ScorerIdentity, create_scorer
 
 
 # measures individual case for a model
@@ -51,6 +51,11 @@ class ModelMeasurement(StrictModel):
     scheduling_delay_ns: int | None = Field(default=None, ge=0)
     response_text: str
     is_correct: bool
+    score: float | None = None
+    scorer_identity: ScorerIdentity = Field(
+        default_factory=lambda: ScorerIdentity(name="exact_match", version="1")
+    )
+    score_details: dict[str, Any] | None = None
 
     client_duration_ns: int = Field(gt=0)
     ttft_ns: int | None = Field(default=None, gt=0)
@@ -162,6 +167,11 @@ class ModelQualitySummary(StrictModel):
     evaluated_run_count: int = Field(ge=0)
     correct_run_count: int = Field(ge=0)
     accuracy: float = Field(ge=0.0, le=1.0)
+    scorer_identity: ScorerIdentity = Field(
+        default_factory=lambda: ScorerIdentity(name="exact_match", version="1")
+    )
+    mean_absolute_error: float | None = Field(default=None, ge=0.0)
+    median_absolute_error: float | None = Field(default=None, ge=0.0)
 
 
 class MetricStatistics(StrictModel):
@@ -343,6 +353,9 @@ def run_model(
             scheduling_delay_ns=scheduling_delay_ns,
             response_text=response_text,
             is_correct=score_result.passed,
+            score=score_result.score,
+            scorer_identity=selected_scorer.identity,
+            score_details=score_result.details,
             client_duration_ns=client_duration_ns,
             ttft_ns=ttft_ns,
             ollama_duration_ns=response.backend_duration_ns,
@@ -779,6 +792,15 @@ def aggregate_quality(
     for (model_name, client_concurrency), model_measurements in grouped.items():
         evaluated_run_count = len(model_measurements)
         correct_run_count = sum(item.is_correct for item in model_measurements)
+        absolute_errors = [
+            error
+            for item in model_measurements
+            if item.score_details is not None
+            and isinstance(
+                error := item.score_details.get("absolute_error"), int | float
+            )
+            and not isinstance(error, bool)
+        ]
         summaries.append(
             ModelQualitySummary(
                 model_name=model_name,
@@ -786,6 +808,13 @@ def aggregate_quality(
                 evaluated_run_count=evaluated_run_count,
                 correct_run_count=correct_run_count,
                 accuracy=correct_run_count / evaluated_run_count,
+                scorer_identity=model_measurements[0].scorer_identity,
+                mean_absolute_error=(
+                    mean(absolute_errors) if absolute_errors else None
+                ),
+                median_absolute_error=(
+                    median(absolute_errors) if absolute_errors else None
+                ),
             )
         )
 
@@ -893,7 +922,7 @@ def run_benchmark(
 ) -> BenchmarkResult:
     started_at = datetime.now(UTC)
     benchmark = load_benchmark(benchmark_path)
-    cases = load_dataset(Path(benchmark.dataset))
+    cases = load_dataset(Path(benchmark.dataset), benchmark.scorer)
     model_wall_durations_ns: dict[tuple[str, int], int] = {}
     model_peak_in_flight: dict[tuple[str, int], int] = {}
     resource_samples: list[ResourceSample] = []

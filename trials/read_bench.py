@@ -7,7 +7,7 @@ BENCHMARK_PATH = Path("bench/sentiment.yaml")
 
 def main() -> None:
     benchmark = load_benchmark(BENCHMARK_PATH)
-    cases = load_dataset(Path(benchmark.dataset))
+    cases = load_dataset(Path(benchmark.dataset), benchmark.scorer)
 
     print(f"benchmark: {benchmark.name}")
     print(f"models: {len(benchmark.models)}")

@@ -17,6 +17,7 @@ from themis.persistence import (
 )
 from themis.resources import ResourcePhaseSummary, ResourceSample, aggregate_resources
 from themis.runner import ModelMeasurement, TrialRecord
+from themis.scoring import ScorerIdentity
 
 
 class DistributionStatistics(StrictModel):
@@ -46,6 +47,31 @@ class ClassificationStatistics(StrictModel):
         return self
 
 
+class ScoringStatistics(StrictModel):
+    scorer_identity: ScorerIdentity
+    passed_count: int = Field(ge=0)
+    evaluated_count: int = Field(ge=0)
+    pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    parsed_response_count: int = Field(ge=0)
+    mean_absolute_error: float | None = Field(default=None, ge=0.0)
+    median_absolute_error: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def values_are_consistent(self) -> "ScoringStatistics":
+        if self.passed_count > self.evaluated_count:
+            raise ValueError("passed count cannot exceed evaluated count")
+        if self.parsed_response_count > self.evaluated_count:
+            raise ValueError("parsed response count cannot exceed evaluated count")
+        expected_rate = (
+            self.passed_count / self.evaluated_count if self.evaluated_count else None
+        )
+        if self.pass_rate != expected_rate:
+            raise ValueError("score pass rate is inconsistent with counts")
+        if (self.mean_absolute_error is None) != (self.median_absolute_error is None):
+            raise ValueError("absolute-error statistics must be both present or absent")
+        return self
+
+
 class ModelModeReport(StrictModel):
     model_name: str = Field(min_length=1)
     execution_mode: Literal["cold", "warm"]
@@ -55,6 +81,7 @@ class ModelModeReport(StrictModel):
     failed_trial_count: int = Field(ge=0)
     failure_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     classification: ClassificationStatistics
+    scoring: ScoringStatistics | None = None
     client_duration_ns: DistributionStatistics | None
     ttft_ns: DistributionStatistics | None = None
     ollama_duration_ns: DistributionStatistics | None
@@ -162,6 +189,15 @@ def _group_report(
     ]
     correct_count = sum(measurement.is_correct for measurement in measurements)
     evaluated_count = len(measurements)
+    absolute_errors = [
+        error
+        for measurement in measurements
+        if measurement.score_details is not None
+        and isinstance(
+            error := measurement.score_details.get("absolute_error"), int | float
+        )
+        and not isinstance(error, bool)
+    ]
     measured_wall_duration_ns = (
         max(record.finished_at for record in records)
         - min(record.started_at for record in records)
@@ -194,6 +230,25 @@ def _group_report(
             correct_count=correct_count,
             evaluated_count=evaluated_count,
             accuracy=(correct_count / evaluated_count if evaluated_count else None),
+        ),
+        scoring=(
+            ScoringStatistics(
+                scorer_identity=measurements[0].scorer_identity,
+                passed_count=correct_count,
+                evaluated_count=evaluated_count,
+                pass_rate=(
+                    correct_count / evaluated_count if evaluated_count else None
+                ),
+                parsed_response_count=len(absolute_errors),
+                mean_absolute_error=(
+                    mean(absolute_errors) if absolute_errors else None
+                ),
+                median_absolute_error=(
+                    median(absolute_errors) if absolute_errors else None
+                ),
+            )
+            if measurements
+            else None
         ),
         client_duration_ns=_distribution(
             [measurement.client_duration_ns for measurement in measurements]
@@ -408,6 +463,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         ttft = group.ttft_ns
         scheduling_delay = group.scheduling_delay_ns
         resources = group.resource_summary
+        scoring = group.scoring
         gpu_lines = []
         if resources is not None:
             gpu_lines = [
@@ -446,6 +502,29 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     "  accuracy: "
                     f"{group.classification.correct_count}/"
                     f"{group.classification.evaluated_count} ({accuracy})"
+                ),
+                (
+                    "  scoring: "
+                    + (
+                        "n/a"
+                        if scoring is None
+                        else (
+                            f"{scoring.scorer_identity.name}, pass rate "
+                            f"{scoring.pass_rate:.1%}; "
+                            "absolute error mean "
+                            + (
+                                "n/a"
+                                if scoring.mean_absolute_error is None
+                                else f"{scoring.mean_absolute_error:g}"
+                            )
+                            + ", median "
+                            + (
+                                "n/a"
+                                if scoring.median_absolute_error is None
+                                else f"{scoring.median_absolute_error:g}"
+                            )
+                        )
+                    )
                 ),
                 (
                     "  client latency: "

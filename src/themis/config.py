@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 from string import Formatter
 from typing import Annotated, Any, Literal
@@ -33,6 +34,22 @@ class ResourceConfig(StrictModel):
     enabled: bool = False
     sample_interval_seconds: float = Field(default=0.5, gt=0.0)
     gpu_provider: Literal["none", "auto", "nvidia", "amd"] = "none"
+
+
+class NumericToleranceScorerConfig(StrictModel):
+    type: Literal["numeric_tolerance"]
+    absolute_tolerance: float = Field(ge=0.0)
+    relative_tolerance: float = Field(ge=0.0)
+
+    @field_validator("absolute_tolerance", "relative_tolerance")
+    @classmethod
+    def tolerances_are_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("numeric tolerances must be finite")
+        return value
+
+
+ScorerConfig = Literal["classification"] | NumericToleranceScorerConfig
 
 
 class OllamaBackendConfig(StrictModel):
@@ -133,7 +150,7 @@ class BenchmarkSpec(StrictModel):
     generation: GenerationConfig
     execution: ExecutionConfig
     dataset: str = Field(min_length=1)
-    scorer: Literal["classification"]
+    scorer: ScorerConfig
     response_mode: Literal["buffered", "streaming"] = "buffered"
     resources: ResourceConfig = Field(default_factory=ResourceConfig)
     backend: BackendConfig = Field(default_factory=OllamaBackendConfig)
@@ -187,7 +204,23 @@ class BenchmarkSpec(StrictModel):
 class BenchmarkCase(StrictModel):
     id: str = Field(min_length=1)
     input: str = Field(min_length=1)
-    expected: str = Field(min_length=1)
+    expected: str | int | float
+
+    @field_validator("expected")
+    @classmethod
+    def expected_is_valid(cls, value: Any) -> str | int | float:
+        if isinstance(value, bool):
+            # Pydantic validators use ValueError to produce a ValidationError.
+            raise ValueError(  # noqa: TRY004
+                "benchmark expected output cannot be boolean"
+            )
+        if isinstance(value, str):
+            if not value:
+                raise ValueError("benchmark expected output cannot be empty")
+            return value
+        if not math.isfinite(value):
+            raise ValueError("benchmark expected output must be finite")
+        return value
 
 
 # we need a seprate class when we have a rule to enforce
@@ -215,7 +248,10 @@ def load_benchmark(path: Path) -> BenchmarkSpec:
     return benchmark.model_copy(update={"dataset": str(dataset_path.resolve())})
 
 
-def load_dataset(path: Path) -> list[BenchmarkCase]:
+def load_dataset(
+    path: Path,
+    scorer: ScorerConfig = "classification",
+) -> list[BenchmarkCase]:
     cases: list[BenchmarkCase] = []
 
     with path.open(encoding="utf-8") as file:
@@ -227,4 +263,15 @@ def load_dataset(path: Path) -> list[BenchmarkCase]:
             case = BenchmarkCase.model_validate(document)
             cases.append(case)
 
-    return BenchmarkDataset.model_validate(cases).root
+    dataset = BenchmarkDataset.model_validate(cases).root
+    numeric_scoring = isinstance(scorer, NumericToleranceScorerConfig)
+    for case in dataset:
+        if numeric_scoring and not isinstance(case.expected, int | float):
+            raise ValueError(
+                f"numeric_tolerance requires a numeric expectation for case {case.id!r}"
+            )
+        if not numeric_scoring and not isinstance(case.expected, str):
+            raise ValueError(
+                f"classification requires a string expectation for case {case.id!r}"
+            )
+    return dataset

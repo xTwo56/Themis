@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from themis.config import (
     BenchmarkSpec,
     ExecutionConfig,
+    NumericToleranceScorerConfig,
     ResourceConfig,
     load_benchmark,
     load_dataset,
@@ -515,6 +516,99 @@ def test_load_dataset_returns_valid_cases(tmp_path: Path) -> None:
     assert cases[1].id == "case-002"
     assert cases[1].input == "I love it."
     assert cases[1].expected == "positive"
+
+
+def test_numeric_tolerance_configuration_and_dataset_are_validated(
+    tmp_path: Path,
+) -> None:
+    document = valid_benchmark_document()
+    document["scorer"] = {
+        "type": "numeric_tolerance",
+        "absolute_tolerance": 0.1,
+        "relative_tolerance": 0.01,
+    }
+    benchmark = BenchmarkSpec.model_validate(document)
+    dataset_path = tmp_path / "numeric.jsonl"
+    dataset_path.write_text(
+        '{"id":"integer","input":"one","expected":10}\n'
+        '{"id":"float","input":"two","expected":2.5}\n',
+        encoding="utf-8",
+    )
+
+    cases = load_dataset(dataset_path, benchmark.scorer)
+
+    assert isinstance(benchmark.scorer, NumericToleranceScorerConfig)
+    assert [case.expected for case in cases] == [10, 2.5]
+
+
+@pytest.mark.parametrize(
+    "scorer",
+    [
+        {
+            "type": "numeric_tolerance",
+            "absolute_tolerance": -0.1,
+            "relative_tolerance": 0.0,
+        },
+        {
+            "type": "numeric_tolerance",
+            "absolute_tolerance": 0.0,
+            "relative_tolerance": -0.1,
+        },
+        {
+            "type": "numeric_tolerance",
+            "absolute_tolerance": float("inf"),
+            "relative_tolerance": 0.0,
+        },
+    ],
+)
+def test_numeric_tolerance_rejects_invalid_tolerances(
+    scorer: dict[str, object],
+) -> None:
+    document = valid_benchmark_document()
+    document["scorer"] = scorer
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        '"10"',
+        "true",
+        "NaN",
+        "Infinity",
+    ],
+)
+def test_numeric_dataset_rejects_non_numeric_or_nonfinite_expectations(
+    tmp_path: Path,
+    expected: str,
+) -> None:
+    dataset_path = tmp_path / "numeric.jsonl"
+    dataset_path.write_text(
+        f'{{"id":"case","input":"value","expected":{expected}}}\n',
+        encoding="utf-8",
+    )
+    scorer = NumericToleranceScorerConfig(
+        type="numeric_tolerance",
+        absolute_tolerance=0,
+        relative_tolerance=0,
+    )
+
+    with pytest.raises((ValidationError, ValueError)):
+        load_dataset(dataset_path, scorer)
+
+
+def test_classification_dataset_still_requires_string_expectations(
+    tmp_path: Path,
+) -> None:
+    dataset_path = tmp_path / "classification.jsonl"
+    dataset_path.write_text(
+        '{"id":"case","input":"value","expected":1}\n', encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="string expectation"):
+        load_dataset(dataset_path)
 
 
 @pytest.mark.parametrize(

@@ -270,7 +270,7 @@ def run_persisted_benchmark(
 ) -> tuple[BenchmarkResult, Path]:
     started_at = datetime.now(UTC)
     benchmark = load_benchmark(benchmark_path)
-    cases = load_dataset(Path(benchmark.dataset))
+    cases = load_dataset(Path(benchmark.dataset), benchmark.scorer)
     persistence = RunPersistence.create(
         output_root,
         benchmark,

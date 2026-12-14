@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import pytest
 from pydantic import ValidationError
 
@@ -7,10 +9,11 @@ from themis.backend import (
     GenerationRequest,
     GenerationResponse,
 )
-from themis.config import BenchmarkCase, BenchmarkSpec
-from themis.runner import execute_benchmark
+from themis.config import BenchmarkCase, BenchmarkSpec, NumericToleranceScorerConfig
+from themis.runner import BenchmarkResult, aggregate_quality, execute_benchmark
 from themis.scoring import (
     ExactMatchScorer,
+    NumericToleranceScorer,
     ScorerCapabilities,
     ScoreResult,
     ScorerIdentity,
@@ -66,6 +69,83 @@ def test_scorer_factory_maps_classification_and_rejects_unknown_types() -> None:
 
     with pytest.raises(ValueError, match="unknown scorer type"):
         create_scorer("semantic")
+
+
+def test_numeric_tolerance_uses_absolute_and_relative_tolerance_formula() -> None:
+    absolute = NumericToleranceScorer(
+        absolute_tolerance=0.1,
+        relative_tolerance=0.0,
+    ).score(" 10.05 ", 10)
+    relative = NumericToleranceScorer(
+        absolute_tolerance=0.0,
+        relative_tolerance=0.1,
+    ).score("110", 100)
+
+    assert absolute.passed is True
+    assert absolute.details == {
+        "parsed_value": 10.05,
+        "expected_value": 10.0,
+        "absolute_error": pytest.approx(0.05),
+        "effective_tolerance": 0.1,
+        "parse_error": None,
+    }
+    assert relative.passed is True
+    assert relative.details is not None
+    assert relative.details["absolute_error"] == 10
+    assert relative.details["effective_tolerance"] == 11
+
+
+@pytest.mark.parametrize(
+    ("response", "parse_error"),
+    [
+        ("The answer is 10", "not a number"),
+        ("10 units", "not a number"),
+        ("", "not a number"),
+        ("NaN", "not finite"),
+        ("inf", "not finite"),
+        ("-Infinity", "not finite"),
+    ],
+)
+def test_numeric_tolerance_requires_one_complete_finite_number(
+    response: str,
+    parse_error: str,
+) -> None:
+    result = NumericToleranceScorer(absolute_tolerance=1, relative_tolerance=0).score(
+        response, 10
+    )
+
+    assert result.score == 0
+    assert result.passed is False
+    assert result.details == {
+        "parsed_value": None,
+        "expected_value": 10.0,
+        "absolute_error": None,
+        "effective_tolerance": None,
+        "parse_error": f"response is {parse_error}",
+    }
+
+
+def test_numeric_tolerance_factory_uses_configured_values() -> None:
+    scorer = create_scorer(
+        NumericToleranceScorerConfig(
+            type="numeric_tolerance",
+            absolute_tolerance=0.25,
+            relative_tolerance=0.0,
+        )
+    )
+
+    assert isinstance(scorer, NumericToleranceScorer)
+    assert scorer.score("1.25", 1).passed is True
+    assert scorer.score("1.251", 1).passed is False
+
+
+def test_numeric_tolerance_rejects_non_numeric_expectation() -> None:
+    scorer = NumericToleranceScorer(absolute_tolerance=0, relative_tolerance=0)
+
+    with pytest.raises(TypeError, match="numeric expectation"):
+        scorer.score("1", True)
+    with pytest.raises(TypeError, match="numeric expectation"):
+        scorer.score("1", "1")
 
 
 class BackendDouble:
@@ -133,7 +213,7 @@ def benchmark_document() -> dict[str, object]:
     }
 
 
-def test_runner_uses_injected_scorer_without_changing_exported_measurements() -> None:
+def test_runner_uses_injected_scorer_and_persists_normalized_result() -> None:
     benchmark = BenchmarkSpec.model_validate(benchmark_document())
     scorer = InjectedScorer()
 
@@ -146,8 +226,60 @@ def test_runner_uses_injected_scorer_without_changing_exported_measurements() ->
 
     assert scorer.calls == [("negative", "negative")] * 2
     assert [measurement.is_correct for measurement in measurements] == [False, False]
-    assert "score" not in measurements[0].model_dump()
-    assert "details" not in measurements[0].model_dump()
+    assert measurements[0].score == 0.25
+    assert measurements[0].scorer_identity.name == "injected"
+    assert measurements[0].score_details == {"injected": True}
+
+
+def test_runner_resolves_numeric_scorer_and_persists_details() -> None:
+    class NumericBackend(BackendDouble):
+        def generate(self, request: GenerationRequest) -> GenerationResponse:
+            return GenerationResponse(text="10.1", raw_response={"response": "10.1"})
+
+    document = benchmark_document()
+    document["scorer"] = {
+        "type": "numeric_tolerance",
+        "absolute_tolerance": 0.2,
+        "relative_tolerance": 0.0,
+    }
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    measurements = execute_benchmark(
+        NumericBackend(),
+        benchmark,
+        [BenchmarkCase(id="one", input="value", expected=10)],
+    )
+
+    assert all(measurement.is_correct for measurement in measurements)
+    assert all(measurement.score == 1.0 for measurement in measurements)
+    assert all(
+        measurement.scorer_identity.name == "numeric_tolerance"
+        for measurement in measurements
+    )
+    assert measurements[0].score_details == {
+        "parsed_value": 10.1,
+        "expected_value": 10.0,
+        "absolute_error": pytest.approx(0.1),
+        "effective_tolerance": 0.2,
+        "parse_error": None,
+    }
+
+    timestamp = datetime.now(UTC)
+    result = BenchmarkResult(
+        schema_version="1.0",
+        started_at=timestamp,
+        ended_at=timestamp,
+        benchmark_spec=benchmark,
+        cases=[BenchmarkCase(id="one", input="value", expected=10)],
+        measurements=measurements,
+        quality_summaries=aggregate_quality(measurements),
+        performance_summaries=[],
+    )
+    round_trip = BenchmarkResult.model_validate_json(result.model_dump_json())
+
+    assert round_trip.measurements[0].scorer_identity.name == "numeric_tolerance"
+    assert round_trip.measurements[0].score_details == measurements[0].score_details
+    assert round_trip.quality_summaries[0].mean_absolute_error == pytest.approx(0.1)
 
 
 def test_configuration_rejects_unknown_scorer_type() -> None:
