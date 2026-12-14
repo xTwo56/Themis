@@ -8,6 +8,7 @@ from themis.config import (
     BenchmarkSpec,
     ExecutionConfig,
     NumericToleranceScorerConfig,
+    RegexScorerConfig,
     ResourceConfig,
     load_benchmark,
     load_dataset,
@@ -35,6 +36,31 @@ def valid_benchmark_document() -> dict[str, object]:
         "ollama_base_url": "http://localhost:11434",
         "request_timeout_seconds": 12.5,
     }
+
+
+def test_regex_scorer_configuration_defaults_and_validation() -> None:
+    document = valid_benchmark_document()
+    document["scorer"] = {"type": "regex"}
+
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    assert benchmark.scorer == RegexScorerConfig(
+        type="regex",
+        mode="fullmatch",
+        ignore_case=False,
+        timeout_seconds=0.1,
+        trim_response=True,
+    )
+
+    for invalid in (
+        {"type": "regex", "mode": "prefix"},
+        {"type": "regex", "timeout_seconds": 0},
+        {"type": "regex", "timeout_seconds": -1},
+        {"type": "regex", "timeout_seconds": float("inf")},
+    ):
+        document["scorer"] = invalid
+        with pytest.raises(ValidationError):
+            BenchmarkSpec.model_validate(document)
 
 
 def test_execution_config_rejects_zero_repetitions() -> None:
@@ -609,6 +635,37 @@ def test_classification_dataset_still_requires_string_expectations(
 
     with pytest.raises(ValueError, match="string expectation"):
         load_dataset(dataset_path)
+
+
+def test_regex_dataset_compiles_all_non_empty_string_expectations(
+    tmp_path: Path,
+) -> None:
+    dataset_path = tmp_path / "regex.jsonl"
+    dataset_path.write_text(
+        '{"id":"one","input":"value","expected":"^yes$"}\n'
+        '{"id":"two","input":"value","expected":"no|maybe"}\n',
+        encoding="utf-8",
+    )
+    scorer = RegexScorerConfig(type="regex")
+
+    cases = load_dataset(dataset_path, scorer)
+
+    assert [case.expected for case in cases] == ["^yes$", "no|maybe"]
+
+
+@pytest.mark.parametrize("expected", ['"("', "1", "true", '""'])
+def test_regex_dataset_rejects_invalid_expectations(
+    tmp_path: Path,
+    expected: str,
+) -> None:
+    dataset_path = tmp_path / "regex.jsonl"
+    dataset_path.write_text(
+        f'{{"id":"case","input":"value","expected":{expected}}}\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises((ValidationError, ValueError)):
+        load_dataset(dataset_path, RegexScorerConfig(type="regex"))
 
 
 @pytest.mark.parametrize(

@@ -9,11 +9,17 @@ from themis.backend import (
     GenerationRequest,
     GenerationResponse,
 )
-from themis.config import BenchmarkCase, BenchmarkSpec, NumericToleranceScorerConfig
+from themis.config import (
+    BenchmarkCase,
+    BenchmarkSpec,
+    NumericToleranceScorerConfig,
+    RegexScorerConfig,
+)
 from themis.runner import BenchmarkResult, aggregate_quality, execute_benchmark
 from themis.scoring import (
     ExactMatchScorer,
     NumericToleranceScorer,
+    RegexScorer,
     ScorerCapabilities,
     ScoreResult,
     ScorerIdentity,
@@ -148,6 +154,65 @@ def test_numeric_tolerance_rejects_non_numeric_expectation() -> None:
         scorer.score("1", "1")
 
 
+def test_regex_fullmatch_trims_response_and_returns_match_details() -> None:
+    result = RegexScorer().score("  answer-42\n", r"answer-\d+")
+
+    assert result == ScoreResult(
+        score=1.0,
+        passed=True,
+        details={
+            "pattern": r"answer-\d+",
+            "mode": "fullmatch",
+            "ignore_case": False,
+            "timeout_seconds": 0.1,
+            "trim_response": True,
+            "matched_span": [0, 9],
+            "matched_text": "answer-42",
+            "timed_out": False,
+            "mismatch": False,
+        },
+    )
+
+
+def test_regex_search_ignore_case_and_optional_trimming() -> None:
+    search = RegexScorer(mode="search", ignore_case=True).score(
+        "prefix YES suffix", "yes"
+    )
+    untrimmed = RegexScorer(trim_response=False).score(" yes ", "yes")
+
+    assert search.passed is True
+    assert search.details is not None
+    assert search.details["matched_span"] == [7, 10]
+    assert search.details["matched_text"] == "YES"
+    assert untrimmed.passed is False
+    assert untrimmed.details is not None
+    assert untrimmed.details["mismatch"] is True
+
+
+def test_regex_mismatch_and_timeout_are_failed_scores() -> None:
+    mismatch = RegexScorer().score("no", "yes")
+    timed_out = RegexScorer(timeout_seconds=1e-9).score("a" * 10_000 + "!", r"(a+)+$")
+
+    assert mismatch.passed is False
+    assert mismatch.details is not None
+    assert mismatch.details["mismatch"] is True
+    assert timed_out.score == 0.0
+    assert timed_out.passed is False
+    assert timed_out.details is not None
+    assert timed_out.details["timed_out"] is True
+
+
+def test_regex_factory_precompiles_all_patterns() -> None:
+    config = RegexScorerConfig(type="regex", mode="search", ignore_case=True)
+
+    scorer = create_scorer(config, expected_values=["yes", "no"])
+
+    assert isinstance(scorer, RegexScorer)
+    assert scorer.score("MAYBE YES", "yes").passed is True
+    with pytest.raises(ValueError, match="invalid regex expectation"):
+        create_scorer(config, expected_values=["valid", "("])
+
+
 class BackendDouble:
     @property
     def identity(self) -> BackendIdentity:
@@ -280,6 +345,84 @@ def test_runner_resolves_numeric_scorer_and_persists_details() -> None:
     assert round_trip.measurements[0].scorer_identity.name == "numeric_tolerance"
     assert round_trip.measurements[0].score_details == measurements[0].score_details
     assert round_trip.quality_summaries[0].mean_absolute_error == pytest.approx(0.1)
+
+
+def test_runner_precompiles_regex_patterns_before_inference() -> None:
+    document = benchmark_document()
+    document["scorer"] = {"type": "regex"}
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    class TrackingBackend(BackendDouble):
+        def __init__(self) -> None:
+            self.generate_calls = 0
+            self.unload_calls = 0
+
+        def generate(self, request: GenerationRequest) -> GenerationResponse:
+            self.generate_calls += 1
+            return super().generate(request)
+
+        def unload(self, model_name: str) -> None:
+            self.unload_calls += 1
+
+    backend = TrackingBackend()
+
+    with pytest.raises(ValueError, match="invalid regex expectation"):
+        execute_benchmark(
+            backend,
+            benchmark,
+            [BenchmarkCase(id="one", input="value", expected="(")],
+        )
+
+    assert backend.generate_calls == 0
+    assert backend.unload_calls == 0
+
+
+def test_runner_persists_regex_configuration_and_match_details() -> None:
+    document = benchmark_document()
+    document["scorer"] = {
+        "type": "regex",
+        "mode": "search",
+        "ignore_case": True,
+        "timeout_seconds": 0.25,
+        "trim_response": False,
+    }
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    measurements = execute_benchmark(
+        BackendDouble(),
+        benchmark,
+        [BenchmarkCase(id="one", input="value", expected="NEG")],
+    )
+
+    assert all(measurement.is_correct for measurement in measurements)
+    assert measurements[0].scorer_identity.name == "regex"
+    assert measurements[0].score_details == {
+        "pattern": "NEG",
+        "mode": "search",
+        "ignore_case": True,
+        "timeout_seconds": 0.25,
+        "trim_response": False,
+        "matched_span": [0, 3],
+        "matched_text": "neg",
+        "timed_out": False,
+        "mismatch": False,
+    }
+
+    timestamp = datetime.now(UTC)
+    result = BenchmarkResult(
+        schema_version="1.0",
+        started_at=timestamp,
+        ended_at=timestamp,
+        benchmark_spec=benchmark,
+        cases=[BenchmarkCase(id="one", input="value", expected="NEG")],
+        measurements=measurements,
+        quality_summaries=aggregate_quality(measurements),
+        performance_summaries=[],
+    )
+    round_trip = BenchmarkResult.model_validate_json(result.model_dump_json())
+
+    assert isinstance(round_trip.benchmark_spec.scorer, RegexScorerConfig)
+    assert round_trip.measurements[0].score_details == measurements[0].score_details
 
 
 def test_configuration_rejects_unknown_scorer_type() -> None:

@@ -172,6 +172,7 @@ class ModelQualitySummary(StrictModel):
     )
     mean_absolute_error: float | None = Field(default=None, ge=0.0)
     median_absolute_error: float | None = Field(default=None, ge=0.0)
+    timeout_count: int = Field(default=0, ge=0)
 
 
 class MetricStatistics(StrictModel):
@@ -334,7 +335,10 @@ def run_model(
     scorer: Scorer | None = None,
 ) -> ModelMeasurement:
     validate_backend_capabilities(backend, benchmark)
-    selected_scorer = scorer or create_scorer(benchmark.scorer)
+    selected_scorer = scorer or create_scorer(
+        benchmark.scorer,
+        expected_values=[case.expected],
+    )
     started_at = datetime.now(UTC)
     try:
         response, client_duration_ns, ttft_ns = _request_model(
@@ -674,7 +678,10 @@ def execute_benchmark(
     scorer: Scorer | None = None,
 ) -> list[ModelMeasurement]:
     validate_backend_capabilities(backend, benchmark)
-    selected_scorer = scorer or create_scorer(benchmark.scorer)
+    selected_scorer = scorer or create_scorer(
+        benchmark.scorer,
+        expected_values=[case.expected for case in cases],
+    )
     measurements: list[ModelMeasurement] = []
     clock = monotonic_ns or time.monotonic_ns
     wait_for_time = sleep or time.sleep
@@ -801,6 +808,11 @@ def aggregate_quality(
             )
             and not isinstance(error, bool)
         ]
+        timeout_count = sum(
+            item.score_details is not None
+            and item.score_details.get("timed_out") is True
+            for item in model_measurements
+        )
         summaries.append(
             ModelQualitySummary(
                 model_name=model_name,
@@ -815,6 +827,7 @@ def aggregate_quality(
                 median_absolute_error=(
                     median(absolute_errors) if absolute_errors else None
                 ),
+                timeout_count=timeout_count,
             )
         )
 

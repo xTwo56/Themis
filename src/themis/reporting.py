@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from themis.config import StrictModel
+from themis.config import ScorerConfig, StrictModel
 from themis.persistence import (
     RunManifest,
     atomic_write_text,
@@ -49,12 +49,14 @@ class ClassificationStatistics(StrictModel):
 
 class ScoringStatistics(StrictModel):
     scorer_identity: ScorerIdentity
+    scorer_config: ScorerConfig | None = None
     passed_count: int = Field(ge=0)
     evaluated_count: int = Field(ge=0)
     pass_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     parsed_response_count: int = Field(ge=0)
     mean_absolute_error: float | None = Field(default=None, ge=0.0)
     median_absolute_error: float | None = Field(default=None, ge=0.0)
+    timeout_count: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def values_are_consistent(self) -> "ScoringStatistics":
@@ -62,6 +64,8 @@ class ScoringStatistics(StrictModel):
             raise ValueError("passed count cannot exceed evaluated count")
         if self.parsed_response_count > self.evaluated_count:
             raise ValueError("parsed response count cannot exceed evaluated count")
+        if self.timeout_count > self.evaluated_count:
+            raise ValueError("timeout count cannot exceed evaluated count")
         expected_rate = (
             self.passed_count / self.evaluated_count if self.evaluated_count else None
         )
@@ -180,6 +184,7 @@ def _group_report(
     records: list[TrialRecord],
     offered_requests_per_second: float | None,
     resource_summary: ResourcePhaseSummary | None,
+    scorer_config: ScorerConfig,
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
     measurements = [
@@ -198,6 +203,11 @@ def _group_report(
         )
         and not isinstance(error, bool)
     ]
+    timeout_count = sum(
+        measurement.score_details is not None
+        and measurement.score_details.get("timed_out") is True
+        for measurement in measurements
+    )
     measured_wall_duration_ns = (
         max(record.finished_at for record in records)
         - min(record.started_at for record in records)
@@ -234,6 +244,7 @@ def _group_report(
         scoring=(
             ScoringStatistics(
                 scorer_identity=measurements[0].scorer_identity,
+                scorer_config=scorer_config,
                 passed_count=correct_count,
                 evaluated_count=evaluated_count,
                 pass_rate=(
@@ -246,6 +257,7 @@ def _group_report(
                 median_absolute_error=(
                     median(absolute_errors) if absolute_errors else None
                 ),
+                timeout_count=timeout_count,
             )
             if measurements
             else None
@@ -382,6 +394,7 @@ def build_benchmark_report(
                     manifest.benchmark_spec.execution.request_rate_per_second,
                 )
             ),
+            manifest.benchmark_spec.scorer,
         )
         for (
             model_name,
@@ -523,6 +536,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                                 if scoring.median_absolute_error is None
                                 else f"{scoring.median_absolute_error:g}"
                             )
+                            + f"; timeouts {scoring.timeout_count}"
                         )
                     )
                 ),

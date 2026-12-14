@@ -4,6 +4,7 @@ from pathlib import Path
 from string import Formatter
 from typing import Annotated, Any, Literal
 
+import regex
 import yaml
 from pydantic import (
     BaseModel,
@@ -49,7 +50,24 @@ class NumericToleranceScorerConfig(StrictModel):
         return value
 
 
-ScorerConfig = Literal["classification"] | NumericToleranceScorerConfig
+class RegexScorerConfig(StrictModel):
+    type: Literal["regex"]
+    mode: Literal["fullmatch", "search"] = "fullmatch"
+    ignore_case: bool = False
+    timeout_seconds: float = Field(default=0.1, gt=0.0)
+    trim_response: bool = True
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def timeout_is_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("regex matching timeout must be finite")
+        return value
+
+
+ScorerConfig = (
+    Literal["classification"] | NumericToleranceScorerConfig | RegexScorerConfig
+)
 
 
 class OllamaBackendConfig(StrictModel):
@@ -265,13 +283,32 @@ def load_dataset(
 
     dataset = BenchmarkDataset.model_validate(cases).root
     numeric_scoring = isinstance(scorer, NumericToleranceScorerConfig)
+    regex_scoring = isinstance(scorer, RegexScorerConfig)
     for case in dataset:
         if numeric_scoring and not isinstance(case.expected, int | float):
             raise ValueError(
                 f"numeric_tolerance requires a numeric expectation for case {case.id!r}"
             )
-        if not numeric_scoring and not isinstance(case.expected, str):
+        if regex_scoring and not isinstance(case.expected, str):
+            raise ValueError(
+                f"regex requires a string expectation for case {case.id!r}"
+            )
+        if (
+            not numeric_scoring
+            and not regex_scoring
+            and not isinstance(case.expected, str)
+        ):
             raise ValueError(
                 f"classification requires a string expectation for case {case.id!r}"
             )
+        if regex_scoring:
+            try:
+                regex.compile(
+                    case.expected,
+                    regex.IGNORECASE if scorer.ignore_case else 0,
+                )
+            except regex.error as error:
+                raise ValueError(
+                    f"invalid regex expectation for case {case.id!r}: {error}"
+                ) from error
     return dataset

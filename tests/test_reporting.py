@@ -5,7 +5,7 @@ from typing import Any, Literal
 import pytest
 
 from themis import persistence
-from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.config import BenchmarkCase, BenchmarkSpec, RegexScorerConfig
 from themis.persistence import RunPersistence
 from themis.reporting import (
     BenchmarkReport,
@@ -285,6 +285,76 @@ def test_report_calculates_numeric_pass_rate_and_parsed_error_statistics(
     assert scoring.parsed_response_count == 2
     assert scoring.mean_absolute_error == 0.2
     assert scoring.median_absolute_error == 0.2
+
+
+def test_report_calculates_regex_pass_rate_and_timeout_count(tmp_path: Path) -> None:
+    document = make_benchmark().model_dump()
+    document["scorer"] = {
+        "type": "regex",
+        "mode": "search",
+        "ignore_case": True,
+        "timeout_seconds": 0.25,
+        "trim_response": True,
+    }
+    benchmark = BenchmarkSpec.model_validate(document)
+    store = RunPersistence.create(
+        tmp_path,
+        benchmark,
+        [BenchmarkCase(id="case-one", input="value", expected="yes")],
+        "0.12.0",
+        run_id="regex-report",
+    )
+
+    def regex_measurement(*, passed: bool, timed_out: bool) -> ModelMeasurement:
+        return ModelMeasurement(
+            model_name="model-a",
+            case_id="case-one",
+            repetition=1,
+            response_text="yes" if passed else "no",
+            is_correct=passed,
+            score=1.0 if passed else 0.0,
+            scorer_identity=ScorerIdentity(name="regex", version="1"),
+            score_details={
+                "pattern": "yes",
+                "mode": "search",
+                "ignore_case": True,
+                "timeout_seconds": 0.25,
+                "trim_response": True,
+                "matched_span": [0, 3] if passed else None,
+                "matched_text": "yes" if passed else None,
+                "timed_out": timed_out,
+                "mismatch": not passed and not timed_out,
+            },
+            client_duration_ns=10,
+            raw_response={"response": "yes" if passed else "no"},
+        )
+
+    for measurement in (
+        regex_measurement(passed=True, timed_out=False),
+        regex_measurement(passed=False, timed_out=False),
+        regex_measurement(passed=False, timed_out=True),
+    ):
+        store.append_trial(make_record("model-a", measurement=measurement))
+
+    report = generate_stored_run_report(store.run_directory)
+    round_trip = BenchmarkReport.model_validate_json(report.model_dump_json())
+    scoring = round_trip.groups[0].scoring
+
+    assert scoring is not None
+    assert scoring.scorer_identity.name == "regex"
+    assert scoring.scorer_config == RegexScorerConfig(
+        type="regex",
+        mode="search",
+        ignore_case=True,
+        timeout_seconds=0.25,
+        trim_response=True,
+    )
+    assert scoring.passed_count == 1
+    assert scoring.evaluated_count == 3
+    assert scoring.pass_rate == 1 / 3
+    assert scoring.timeout_count == 1
+    assert scoring.mean_absolute_error is None
+    assert round_trip.groups[0].classification.accuracy == 1 / 3
 
 
 def test_report_groups_by_model_and_execution_mode(tmp_path: Path) -> None:
