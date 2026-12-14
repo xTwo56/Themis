@@ -133,7 +133,9 @@ def _weighted_throughput(
     valid = [
         measurement
         for measurement in measurements
-        if getattr(measurement, duration_field) > 0
+        if getattr(measurement, duration_field) is not None
+        and getattr(measurement, duration_field) > 0
+        and getattr(measurement, token_field) is not None
     ]
     if not valid:
         return None
@@ -204,16 +206,32 @@ def _group_report(
             ]
         ),
         ollama_duration_ns=_distribution(
-            [measurement.ollama_duration_ns for measurement in measurements]
+            [
+                measurement.ollama_duration_ns
+                for measurement in measurements
+                if measurement.ollama_duration_ns is not None
+            ]
         ),
         load_duration_ns=_distribution(
-            [measurement.load_duration_ns for measurement in measurements]
+            [
+                measurement.load_duration_ns
+                for measurement in measurements
+                if measurement.load_duration_ns is not None
+            ]
         ),
         prompt_duration_ns=_distribution(
-            [measurement.prompt_duration_ns for measurement in measurements]
+            [
+                measurement.prompt_duration_ns
+                for measurement in measurements
+                if measurement.prompt_duration_ns is not None
+            ]
         ),
         output_duration_ns=_distribution(
-            [measurement.output_duration_ns for measurement in measurements]
+            [
+                measurement.output_duration_ns
+                for measurement in measurements
+                if measurement.output_duration_ns is not None
+            ]
         ),
         prompt_tokens_per_second=_weighted_throughput(
             measurements,

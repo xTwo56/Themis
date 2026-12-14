@@ -4,6 +4,7 @@ from threading import Event, Lock
 from typing import Any
 
 from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.ollama import OllamaBackend
 from themis.persistence import RunManifest, RunPersistence, load_trial_records
 from themis.reporting import BenchmarkReport, build_benchmark_report
 from themis.runner import (
@@ -152,7 +153,7 @@ def test_fixed_rate_preserves_targets_and_records_capacity_delay() -> None:
     peaks: dict[tuple[str, int], int] = {}
 
     measurements = execute_benchmark(
-        TimedClient(clock, 1_000_000_000),
+        OllamaBackend(benchmark, TimedClient(clock, 1_000_000_000)),
         benchmark,
         make_cases(),
         record_trial=records.append,
@@ -190,7 +191,7 @@ def test_fixed_rate_waits_for_each_scheduled_interval() -> None:
     clock = FakeClock()
 
     measurements = execute_benchmark(
-        TimedClient(clock, 0),
+        OllamaBackend(benchmark, TimedClient(clock, 0)),
         benchmark,
         make_cases(),
         monotonic_ns=clock,
@@ -208,7 +209,7 @@ def test_fixed_rate_never_exceeds_maximum_in_flight() -> None:
     peaks: dict[tuple[str, int], int] = {}
 
     execute_benchmark(
-        client,
+        OllamaBackend(benchmark, client),
         benchmark,
         make_cases(),
         model_peak_in_flight=peaks,
@@ -228,7 +229,7 @@ def test_rate_fields_survive_durable_and_report_round_trips(tmp_path: Path) -> N
     walls: dict[tuple[str, int], int] = {}
     peaks: dict[tuple[str, int], int] = {}
     measurements = execute_benchmark(
-        TimedClient(clock, 1_000_000_000),
+        OllamaBackend(benchmark, TimedClient(clock, 1_000_000_000)),
         benchmark,
         cases,
         record_trial=records.append,

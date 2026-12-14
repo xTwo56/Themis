@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
+from themis.backend import InferenceBackend
 from themis.config import (
     BenchmarkCase,
     BenchmarkDataset,
@@ -22,7 +23,6 @@ from themis.resources import ResourceSample, aggregate_resources
 from themis.runner import (
     BenchmarkResult,
     ErrorInformation,
-    HttpClient,
     TrialRecord,
     aggregate_performance,
     aggregate_quality,
@@ -263,7 +263,7 @@ def load_resource_samples(path: Path) -> list[ResourceSample]:
 
 
 def run_persisted_benchmark(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark_path: Path,
     ollama_version: str,
     output_root: Path = Path("results"),
@@ -285,7 +285,7 @@ def run_persisted_benchmark(
         model_peak_in_flight: dict[tuple[str, int], int] = {}
         resource_samples: list[ResourceSample] = []
         measurements = execute_benchmark(
-            client,
+            backend,
             benchmark,
             cases,
             record_trial=persistence.append_trial,

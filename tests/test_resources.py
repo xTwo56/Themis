@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.ollama import OllamaBackend
 from themis.persistence import (
     RunPersistence,
     load_resource_samples,
@@ -154,7 +155,7 @@ def test_monitoring_wraps_only_measured_sweep_phases() -> None:
     benchmark = make_benchmark(levels=[1, 2])
 
     execute_benchmark(
-        LifecycleClient(events),
+        OllamaBackend(benchmark, LifecycleClient(events)),
         benchmark,
         cases(),
         resource_samples=samples,
@@ -193,7 +194,7 @@ def test_monitoring_tags_fixed_rate_and_stops_after_failure() -> None:
 
     with pytest.raises(RuntimeError, match="inference failed"):
         execute_benchmark(
-            LifecycleClient(events, fail=True),
+            OllamaBackend(benchmark, LifecycleClient(events, fail=True)),
             benchmark,
             cases(),
             resource_samples=samples,

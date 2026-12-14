@@ -7,7 +7,8 @@ import yaml
 from pydantic import ValidationError
 
 from themis import persistence
-from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.config import BenchmarkCase, BenchmarkSpec, load_benchmark
+from themis.ollama import OllamaBackend
 from themis.persistence import (
     RunPersistence,
     load_run_manifest,
@@ -331,9 +332,10 @@ def test_successful_persisted_run_writes_trials_result_and_manifest(
     benchmark_path = write_benchmark_files(tmp_path, mode="warm")
     output_root = tmp_path / "results"
     client = StubClient()
+    benchmark = load_benchmark(benchmark_path)
 
     result, run_directory = run_persisted_benchmark(
-        client,
+        OllamaBackend(benchmark, client),
         benchmark_path,
         "0.12.0",
         output_root,
@@ -368,10 +370,12 @@ def test_completed_trials_survive_later_failure(tmp_path: Path) -> None:
     benchmark_path = write_benchmark_files(tmp_path)
     output_root = tmp_path / "results"
     inference_error = RuntimeError("inference failed")
+    client = StubClient(errors={3: inference_error})
+    benchmark = load_benchmark(benchmark_path)
 
     with pytest.raises(RuntimeError) as raised:
         run_persisted_benchmark(
-            StubClient(errors={3: inference_error}),
+            OllamaBackend(benchmark, client),
             benchmark_path,
             "0.12.0",
             output_root,

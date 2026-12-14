@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from themis.config import BenchmarkCase, BenchmarkSpec, ResourceConfig
+from themis.ollama import OllamaBackend
 from themis.persistence import RunPersistence, load_resource_samples
 from themis.reporting import generate_stored_run_report, render_benchmark_report
 from themis.resources import (
@@ -202,10 +203,11 @@ def test_explicit_provider_fails_before_model_lifecycle() -> None:
         def post(self, *args: Any, **kwargs: Any) -> Any:
             raise AssertionError("model lifecycle must not start")
 
+    benchmark = benchmark_with_gpu("nvidia")
     with pytest.raises(RuntimeError, match="provider 'nvidia'"):
         execute_benchmark(
-            NoCallsClient(),
-            benchmark_with_gpu("nvidia"),
+            OllamaBackend(benchmark, NoCallsClient()),
+            benchmark,
             [BenchmarkCase(id="one", input="one", expected="yes")],
             gpu_tool_finder=lambda tool: None,
         )

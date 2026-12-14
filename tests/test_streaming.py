@@ -9,6 +9,7 @@ import pytest
 
 from themis import runner
 from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.ollama import OllamaBackend
 from themis.runner import run_model
 
 
@@ -118,9 +119,10 @@ def test_streaming_reconstructs_response_and_measures_first_nonempty_chunk(
     times = iter([100, 160, 300])
     monkeypatch.setattr(runner.time, "perf_counter_ns", lambda: next(times))
 
+    benchmark = make_benchmark()
     measurement = run_model(
-        client,
-        make_benchmark(),
+        OllamaBackend(benchmark, client),
+        benchmark,
         BenchmarkCase(id="one", input="Good", expected="positive"),
         "model-a",
         1,
@@ -148,9 +150,10 @@ def test_streaming_ignores_empty_chunks_when_measuring_ttft(
     times = iter([10, 40, 70])
     monkeypatch.setattr(runner.time, "perf_counter_ns", lambda: next(times))
 
+    benchmark = make_benchmark()
     measurement = run_model(
-        client,
-        make_benchmark(),
+        OllamaBackend(benchmark, client),
+        benchmark,
         BenchmarkCase(id="one", input="Question", expected="yes"),
         "model-a",
         1,
@@ -165,8 +168,8 @@ def test_streaming_rejects_malformed_json() -> None:
 
     with pytest.raises(json.JSONDecodeError):
         run_model(
-            client,
-            make_benchmark(),
+            OllamaBackend(benchmark := make_benchmark(), client),
+            benchmark,
             BenchmarkCase(id="one", input="Question", expected="yes"),
             "model-a",
             1,
@@ -178,8 +181,8 @@ def test_streaming_requires_final_done_chunk() -> None:
 
     with pytest.raises(ValueError, match="final done chunk"):
         run_model(
-            client,
-            make_benchmark(),
+            OllamaBackend(benchmark := make_benchmark(), client),
+            benchmark,
             BenchmarkCase(id="one", input="Question", expected="yes"),
             "model-a",
             1,
@@ -194,8 +197,8 @@ def test_streaming_propagates_http_failure() -> None:
 
     with pytest.raises(httpx.HTTPStatusError):
         run_model(
-            client,
-            make_benchmark(),
+            OllamaBackend(benchmark := make_benchmark(), client),
+            benchmark,
             BenchmarkCase(id="one", input="Question", expected="yes"),
             "model-a",
             1,

@@ -11,6 +11,7 @@ from themis.config import (
     load_benchmark,
     load_dataset,
 )
+from themis.ollama import OllamaBackend
 
 
 def valid_benchmark_document() -> dict[str, object]:
@@ -148,6 +149,62 @@ def test_resource_config_defaults_to_disabled() -> None:
     )
 
 
+def test_backend_defaults_to_ollama_for_existing_configuration() -> None:
+    benchmark = BenchmarkSpec.model_validate(valid_benchmark_document())
+
+    assert benchmark.backend.type == "ollama"
+
+
+def test_openai_compatible_backend_configuration_is_validated() -> None:
+    document = valid_benchmark_document()
+    document["execution"] = {"warmup_runs": 1, "repetitions": 1, "mode": "warm"}
+    document["backend"] = {
+        "type": "openai_compatible",
+        "base_url": "http://localhost:8080/",
+        "api_key_env": "THEMIS_TEST_API_KEY",
+    }
+
+    benchmark = BenchmarkSpec.model_validate(document)
+
+    assert benchmark.backend.type == "openai_compatible"
+    assert str(benchmark.backend.base_url) == "http://localhost:8080/"
+    assert benchmark.backend.api_key_env == "THEMIS_TEST_API_KEY"
+
+
+def test_openai_compatible_backend_rejects_cold_mode() -> None:
+    document = valid_benchmark_document()
+    document["backend"] = {
+        "type": "openai_compatible",
+        "base_url": "http://localhost:8080",
+    }
+
+    with pytest.raises(ValidationError, match="does not support cold mode"):
+        BenchmarkSpec.model_validate(document)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        {"type": "openai_compatible", "base_url": "not-a-url"},
+        {
+            "type": "openai_compatible",
+            "base_url": "http://localhost:8080",
+            "api_key_env": "INVALID-NAME",
+        },
+        {"type": "unknown", "base_url": "http://localhost:8080"},
+    ],
+)
+def test_backend_configuration_rejects_invalid_values(
+    backend: dict[str, object],
+) -> None:
+    document = valid_benchmark_document()
+    document["execution"] = {"warmup_runs": 1, "repetitions": 1, "mode": "warm"}
+    document["backend"] = backend
+
+    with pytest.raises(ValidationError):
+        BenchmarkSpec.model_validate(document)
+
+
 @pytest.mark.parametrize("sample_interval", [0, -0.1])
 def test_resource_config_rejects_nonpositive_interval(
     sample_interval: float,
@@ -199,8 +256,9 @@ def test_benchmark_spec_joins_ollama_urls(
 
     benchmark = BenchmarkSpec.model_validate(document)
 
-    assert benchmark.ollama_generate_url == generate_url
-    assert benchmark.ollama_version_url == version_url
+    backend = OllamaBackend(benchmark, object())  # type: ignore[arg-type]
+    assert backend.generate_url == generate_url
+    assert backend.version_url == version_url
 
 
 def test_benchmark_spec_rejects_invalid_ollama_url() -> None:

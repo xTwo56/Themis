@@ -1,24 +1,26 @@
 import argparse
 import sys
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from pathlib import Path
+from typing import Any
 
-import httpx
-
-from themis.config import BenchmarkSpec, load_benchmark
+from themis.backend import InferenceBackend
+from themis.config import OpenAICompatibleBackendConfig, load_benchmark
+from themis.ollama import OllamaBackend, create_ollama_client
+from themis.openai_compatible import OpenAICompatibleBackend, create_openai_client
 from themis.persistence import run_persisted_benchmark
 from themis.reporting import (
     export_benchmark_report,
     generate_stored_run_report,
     render_benchmark_report,
 )
-from themis.runner import create_ollama_client
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="themis",
-        description="Run and report reproducible Ollama benchmarks.",
+        description="Run and report reproducible local inference benchmarks.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -42,32 +44,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _ollama_version(client: httpx.Client, benchmark: BenchmarkSpec) -> str:
-    try:
-        response = client.get(
-            benchmark.ollama_version_url,
-            timeout=benchmark.request_timeout_seconds,
-        )
-        response.raise_for_status()
-    except httpx.HTTPError as error:
-        raise RuntimeError(
-            f"Ollama is unavailable at {benchmark.ollama_base_url}: {error}"
-        ) from error
-
-    document = response.json()
-    if not isinstance(document, dict) or not isinstance(document.get("version"), str):
-        raise TypeError("Ollama version response does not contain a string version")
-    return document["version"]
-
-
 def _run(benchmark_path: Path, output_root: Path) -> Path:
     benchmark = load_benchmark(benchmark_path)
-    with create_ollama_client(benchmark) as client:
-        ollama_version = _ollama_version(client, benchmark)
+    client_context: AbstractContextManager[Any]
+    if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
+        client_context = create_openai_client(benchmark)
+    else:
+        client_context = create_ollama_client(benchmark)
+    with client_context as client:
+        backend: InferenceBackend
+        if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
+            backend = OpenAICompatibleBackend(benchmark, client)
+        else:
+            backend = OllamaBackend(benchmark, client)
+        identity = backend.health_check()
         _, run_directory = run_persisted_benchmark(
-            client,
+            backend,
             benchmark_path,
-            ollama_version,
+            identity.version or "unknown",
             output_root,
         )
 

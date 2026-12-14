@@ -1,4 +1,3 @@
-import json
 import time
 from collections import defaultdict
 from collections.abc import Callable
@@ -10,9 +9,13 @@ from statistics import mean, median
 from threading import Lock
 from typing import Any, Literal, Protocol
 
-import httpx
 from pydantic import Field, field_validator, model_validator
 
+from themis.backend import (
+    GenerationRequest,
+    GenerationResponse,
+    InferenceBackend,
+)
 from themis.config import (
     BenchmarkCase,
     BenchmarkSpec,
@@ -51,13 +54,13 @@ class ModelMeasurement(StrictModel):
 
     client_duration_ns: int = Field(gt=0)
     ttft_ns: int | None = Field(default=None, gt=0)
-    ollama_duration_ns: int = Field(gt=0)
-    load_duration_ns: int = Field(ge=0)
+    ollama_duration_ns: int | None = Field(default=None, gt=0)
+    load_duration_ns: int | None = Field(default=None, ge=0)
 
-    prompt_token_count: int = Field(ge=0)
-    prompt_duration_ns: int = Field(ge=0)
-    output_token_count: int = Field(ge=0)
-    output_duration_ns: int = Field(ge=0)
+    prompt_token_count: int | None = Field(default=None, ge=0)
+    prompt_duration_ns: int | None = Field(default=None, ge=0)
+    output_token_count: int | None = Field(default=None, ge=0)
+    output_duration_ns: int | None = Field(default=None, ge=0)
 
     raw_response: dict[str, Any]
 
@@ -76,13 +79,13 @@ class ModelMeasurement(StrictModel):
 
     @property
     def prompt_tokens_per_second(self) -> float | None:
-        if self.prompt_duration_ns == 0:
+        if self.prompt_duration_ns in (None, 0) or self.prompt_token_count is None:
             return None
         return self.prompt_token_count / (self.prompt_duration_ns / 1_000_000_000)
 
     @property
     def output_tokens_per_second(self) -> float | None:
-        if self.output_duration_ns == 0:
+        if self.output_duration_ns in (None, 0) or self.output_token_count is None:
             return None
         return self.output_token_count / (self.output_duration_ns / 1_000_000_000)
 
@@ -173,8 +176,8 @@ class ModelPerformanceSummary(StrictModel):
     measured_run_count: int = Field(ge=0)
     client_duration_ns: MetricStatistics
     ttft_ns: MetricStatistics | None = None
-    ollama_duration_ns: MetricStatistics
-    load_duration_ns: MetricStatistics
+    ollama_duration_ns: MetricStatistics | None
+    load_duration_ns: MetricStatistics | None
     prompt_tokens_per_second: MetricStatistics | None
     output_tokens_per_second: MetricStatistics | None
     measured_wall_duration_ns: int | None = Field(default=None, gt=0)
@@ -213,34 +216,6 @@ class BenchmarkResult(StrictModel):
         return self
 
 
-# protocol defines an interface by listing the methods an object must implement (smth like traits)
-class Response(Protocol):
-    def raise_for_status(self) -> None: ...
-
-    def json(self) -> Any: ...
-
-    def iter_lines(self) -> Any: ...
-
-
-class HttpClient(Protocol):
-    def post(
-        self,
-        url: str,
-        *,
-        json: dict[str, Any],
-        timeout: float,
-    ) -> Response: ...
-
-    def stream(
-        self,
-        method: str,
-        url: str,
-        *,
-        json: dict[str, Any],
-        timeout: float,
-    ) -> Any: ...
-
-
 class PhaseResourceSampler(Protocol):
     def start(self) -> None: ...
 
@@ -252,138 +227,90 @@ ResourceSamplerFactory = Callable[
 ]
 
 
-def create_ollama_client(benchmark: BenchmarkSpec) -> httpx.Client:
-    return httpx.Client(timeout=benchmark.request_timeout_seconds)
-
-
-def unload_model(
-    client: HttpClient,
-    benchmark: BenchmarkSpec,
-    model_name: str,
-) -> None:
-    """Unload a model without recording or timing a benchmark measurement."""
-    response = client.post(
-        benchmark.ollama_generate_url,
-        json={"model": model_name, "keep_alive": 0},
-        timeout=benchmark.request_timeout_seconds,
-    )
-    response.raise_for_status()
-
-
-def _inference_request_body(
+def _generation_request(
     benchmark: BenchmarkSpec,
     case: BenchmarkCase,
     model_name: str,
-) -> dict[str, Any]:
-    keep_alive = 0 if benchmark.execution.mode == "cold" else -1
-    return {
-        "model": model_name,
-        "prompt": benchmark.prompt_template.format(input=case.input),
-        "stream": benchmark.response_mode == "streaming",
-        "keep_alive": keep_alive,
-        "options": {
-            "temperature": benchmark.generation.temperature,
-            "num_predict": benchmark.generation.max_output_tokens,
-            "num_ctx": benchmark.generation.context_length,
-        },
-    }
+) -> GenerationRequest:
+    return GenerationRequest(
+        model_name=model_name,
+        prompt=benchmark.prompt_template.format(input=case.input),
+        streaming=benchmark.response_mode == "streaming",
+        model_retention=(
+            "unload_after" if benchmark.execution.mode == "cold" else "resident"
+        ),
+        temperature=benchmark.generation.temperature,
+        max_output_tokens=benchmark.generation.max_output_tokens,
+        context_length=benchmark.generation.context_length,
+    )
 
 
 def _warm_up_model(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     case: BenchmarkCase,
     model_name: str,
 ) -> None:
-    request_body = _inference_request_body(benchmark, case, model_name)
-    if benchmark.response_mode == "streaming":
-        _request_streaming_model(client, benchmark, request_body, measure=False)
-        return
-    response = client.post(
-        benchmark.ollama_generate_url,
-        json=request_body,
-        timeout=benchmark.request_timeout_seconds,
-    )
-    response.raise_for_status()
+    backend.warm_up(_generation_request(benchmark, case, model_name))
 
 
 def _request_model(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     case: BenchmarkCase,
     model_name: str,
-) -> tuple[dict[str, Any], int, int | None]:
-    request_body = _inference_request_body(benchmark, case, model_name)
-    if benchmark.response_mode == "streaming":
-        return _request_streaming_model(client, benchmark, request_body)
+) -> tuple[GenerationResponse, int, int | None]:
+    request = _generation_request(benchmark, case, model_name)
+    if request.streaming:
+        return _request_streaming_model(backend, request)
 
     started_ns = time.perf_counter_ns()
-    response = client.post(
-        benchmark.ollama_generate_url,
-        json=request_body,
-        timeout=benchmark.request_timeout_seconds,
-    )
+    response = backend.generate(request)
     client_duration_ns = max(1, time.perf_counter_ns() - started_ns)
-    response.raise_for_status()
-    return response.json(), client_duration_ns, None
+    return response, client_duration_ns, None
 
 
 def _request_streaming_model(
-    client: HttpClient,
-    benchmark: BenchmarkSpec,
-    request_body: dict[str, Any],
-    *,
-    measure: bool = True,
-) -> tuple[dict[str, Any], int, int | None]:
-    started_ns = time.perf_counter_ns() if measure else None
-    chunks: list[dict[str, Any]] = []
-    response_parts: list[str] = []
+    backend: InferenceBackend,
+    request: GenerationRequest,
+) -> tuple[GenerationResponse, int, int | None]:
+    started_ns = time.perf_counter_ns()
     ttft_ns: int | None = None
-    final_chunk: dict[str, Any] | None = None
+    final_response: GenerationResponse | None = None
+    for chunk in backend.generate_stream(request):
+        if chunk.text and ttft_ns is None:
+            ttft_ns = max(1, time.perf_counter_ns() - started_ns)
+        if chunk.done:
+            final_response = chunk.final_response
+    client_duration_ns = max(1, time.perf_counter_ns() - started_ns)
+    if final_response is None:
+        raise ValueError("stream ended without a final response")
+    return final_response, client_duration_ns, ttft_ns
 
-    with client.stream(
-        "POST",
-        benchmark.ollama_generate_url,
-        json=request_body,
-        timeout=benchmark.request_timeout_seconds,
-    ) as response:
-        response.raise_for_status()
-        for line in response.iter_lines():
-            if not line:
-                continue
-            chunk = json.loads(line)
-            if not isinstance(chunk, dict):
-                raise TypeError("Ollama stream chunk must be a JSON object")
-            chunks.append(chunk)
-            if "error" in chunk:
-                raise RuntimeError(f"Ollama streaming error: {chunk['error']}")
-            output = chunk.get("response", "")
-            if not isinstance(output, str):
-                raise TypeError("Ollama stream response chunk must be a string")
-            if output:
-                if ttft_ns is None and started_ns is not None:
-                    ttft_ns = max(1, time.perf_counter_ns() - started_ns)
-                response_parts.append(output)
-            if chunk.get("done") is True:
-                final_chunk = chunk
-                break
 
-    client_duration_ns = (
-        max(1, time.perf_counter_ns() - started_ns) if started_ns is not None else 1
-    )
-    if final_chunk is None:
-        raise ValueError("Ollama stream ended without a final done chunk")
-
-    result = {
-        **final_chunk,
-        "response": "".join(response_parts),
-        "stream_chunks": chunks,
-    }
-    return result, client_duration_ns, ttft_ns
+def validate_backend_capabilities(
+    backend: InferenceBackend,
+    benchmark: BenchmarkSpec,
+) -> None:
+    capabilities = backend.capabilities
+    if benchmark.response_mode == "streaming" and not capabilities.streaming_generation:
+        raise ValueError("configured backend does not support streaming generation")
+    if benchmark.response_mode == "buffered" and not capabilities.buffered_generation:
+        raise ValueError("configured backend does not support buffered generation")
+    if benchmark.execution.mode == "cold" and (
+        not capabilities.cold_requests or not capabilities.unload
+    ):
+        raise ValueError(
+            "configured backend does not support cold lifecycle requests and unloading"
+        )
+    if benchmark.execution.mode == "warm" and (
+        not capabilities.warm_up or not capabilities.resident_requests
+    ):
+        raise ValueError("configured backend does not support warm lifecycle requests")
 
 
 def run_model(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     case: BenchmarkCase,
     model_name: str,
@@ -395,12 +322,13 @@ def run_model(
     scheduled_offset_ns: int | None = None,
     scheduling_delay_ns: int | None = None,
 ) -> ModelMeasurement:
+    validate_backend_capabilities(backend, benchmark)
     started_at = datetime.now(UTC)
     try:
-        result, client_duration_ns, ttft_ns = _request_model(
-            client, benchmark, case, model_name
+        response, client_duration_ns, ttft_ns = _request_model(
+            backend, benchmark, case, model_name
         )
-        response_text = result["response"]
+        response_text = response.text
         measurement = ModelMeasurement(
             model_name=model_name,
             case_id=case.id,
@@ -414,13 +342,13 @@ def run_model(
             is_correct=score_classification_response(response_text, case.expected),
             client_duration_ns=client_duration_ns,
             ttft_ns=ttft_ns,
-            ollama_duration_ns=result["total_duration"],
-            load_duration_ns=result["load_duration"],
-            prompt_token_count=result["prompt_eval_count"],
-            prompt_duration_ns=result["prompt_eval_duration"],
-            output_token_count=result["eval_count"],
-            output_duration_ns=result["eval_duration"],
-            raw_response=result,
+            ollama_duration_ns=response.backend_duration_ns,
+            load_duration_ns=response.load_duration_ns,
+            prompt_token_count=response.prompt_token_count,
+            prompt_duration_ns=response.prompt_duration_ns,
+            output_token_count=response.output_token_count,
+            output_duration_ns=response.output_duration_ns,
+            raw_response=response.raw_response,
         )
     except Exception as error:
         if record_trial is not None:
@@ -481,7 +409,7 @@ class _SynchronizedTrialRecorder:
 
 
 def _measure_model_cases(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     cases: list[BenchmarkCase],
     model_name: str,
@@ -501,7 +429,7 @@ def _measure_model_cases(
 
     if benchmark.execution.request_rate_per_second is not None:
         return _measure_rate_limited_jobs(
-            client,
+            backend,
             benchmark,
             model_name,
             record_trial,
@@ -517,7 +445,7 @@ def _measure_model_cases(
         for job_sequence, case, repetition in jobs:
             measurements.append(
                 run_model(
-                    client,
+                    backend,
                     benchmark,
                     case,
                     model_name,
@@ -539,7 +467,7 @@ def _measure_model_cases(
         futures = [
             executor.submit(
                 run_model,
-                client,
+                backend,
                 benchmark,
                 case,
                 model_name,
@@ -554,7 +482,7 @@ def _measure_model_cases(
 
 
 def _measure_rate_limited_jobs(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     model_name: str,
     record_trial: TrialRecorder | None,
@@ -593,7 +521,7 @@ def _measure_rate_limited_jobs(
 
             future = executor.submit(
                 run_model,
-                client,
+                backend,
                 benchmark,
                 case,
                 model_name,
@@ -613,7 +541,7 @@ def _measure_rate_limited_jobs(
 
 
 def _execute_warm_model(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     cases: list[BenchmarkCase],
     model_name: str,
@@ -625,10 +553,11 @@ def _execute_warm_model(
     resource_sampler_factory: ResourceSamplerFactory | None,
     record_resource: ResourceRecorder,
 ) -> tuple[list[ModelMeasurement], int, int | None]:
-    unload_model(client, benchmark, model_name)
+    if backend.capabilities.unload:
+        backend.unload(model_name)
     try:
         for _ in range(benchmark.execution.warmup_runs):
-            _warm_up_model(client, benchmark, cases[0], model_name)
+            _warm_up_model(backend, benchmark, cases[0], model_name)
         sampler = _start_resource_sampler(
             resource_sampler_factory,
             model_name,
@@ -639,7 +568,7 @@ def _execute_warm_model(
         measured_started_ns = monotonic_ns()
         try:
             measurements, peak_in_flight = _measure_model_cases(
-                client,
+                backend,
                 benchmark,
                 cases,
                 model_name,
@@ -659,10 +588,12 @@ def _execute_warm_model(
         # Cleanup is best-effort when benchmark work has already failed; the
         # original error is the actionable cause and must remain visible.
         with suppress(Exception):
-            unload_model(client, benchmark, model_name)
+            if backend.capabilities.unload:
+                backend.unload(model_name)
         raise
 
-    unload_model(client, benchmark, model_name)
+    if backend.capabilities.unload:
+        backend.unload(model_name)
     return measurements, measured_wall_duration_ns, peak_in_flight
 
 
@@ -700,7 +631,7 @@ def _stop_resource_sampler(
 
 
 def execute_benchmark(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark: BenchmarkSpec,
     cases: list[BenchmarkCase],
     record_trial: TrialRecorder | None = None,
@@ -717,6 +648,7 @@ def execute_benchmark(
     gpu_tool_finder: ToolFinder | None = None,
     gpu_command_timeout_seconds: float = GPU_COMMAND_TIMEOUT_SECONDS,
 ) -> list[ModelMeasurement]:
+    validate_backend_capabilities(backend, benchmark)
     measurements: list[ModelMeasurement] = []
     clock = monotonic_ns or time.monotonic_ns
     wait_for_time = sleep or time.sleep
@@ -765,7 +697,7 @@ def execute_benchmark(
                     measured_wall_duration_ns,
                     peak_in_flight,
                 ) = _execute_warm_model(
-                    client,
+                    backend,
                     benchmark,
                     cases,
                     model_name,
@@ -778,7 +710,7 @@ def execute_benchmark(
                     collect_resource,
                 )
             else:
-                unload_model(client, benchmark, model_name)
+                backend.unload(model_name)
                 sampler = _start_resource_sampler(
                     sampler_factory,
                     model_name,
@@ -789,7 +721,7 @@ def execute_benchmark(
                 measured_started_ns = clock()
                 try:
                     model_measurements, peak_in_flight = _measure_model_cases(
-                        client,
+                        backend,
                         benchmark,
                         cases,
                         model_name,
@@ -850,7 +782,7 @@ def _metric_statistics(values: list[int | float]) -> MetricStatistics:
 
 
 def _optional_metric_statistics(
-    values: list[float | None],
+    values: list[int | float | None],
 ) -> MetricStatistics | None:
     valid_values = [value for value in values if value is not None]
     if not valid_values:
@@ -910,10 +842,10 @@ def aggregate_performance(
                 ttft_ns=_optional_metric_statistics(
                     [item.ttft_ns for item in model_measurements]
                 ),
-                ollama_duration_ns=_metric_statistics(
+                ollama_duration_ns=_optional_metric_statistics(
                     [item.ollama_duration_ns for item in model_measurements]
                 ),
-                load_duration_ns=_metric_statistics(
+                load_duration_ns=_optional_metric_statistics(
                     [item.load_duration_ns for item in model_measurements]
                 ),
                 prompt_tokens_per_second=_optional_metric_statistics(
@@ -941,7 +873,7 @@ def aggregate_performance(
 
 
 def run_benchmark(
-    client: HttpClient,
+    backend: InferenceBackend,
     benchmark_path: Path,
 ) -> BenchmarkResult:
     started_at = datetime.now(UTC)
@@ -951,7 +883,7 @@ def run_benchmark(
     model_peak_in_flight: dict[tuple[str, int], int] = {}
     resource_samples: list[ResourceSample] = []
     measurements = execute_benchmark(
-        client,
+        backend,
         benchmark,
         cases,
         model_wall_durations_ns=model_wall_durations_ns,

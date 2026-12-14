@@ -6,12 +6,12 @@ import pytest
 
 from themis import runner
 from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.ollama import OllamaBackend, create_ollama_client
 from themis.runner import (
     BenchmarkResult,
     ModelMeasurement,
     aggregate_performance,
     aggregate_quality,
-    create_ollama_client,
     execute_benchmark,
     export_benchmark_result,
     run_model,
@@ -148,7 +148,9 @@ def test_run_model_propagates_case_id_and_correctness() -> None:
         timeout=17.5,
     )
 
-    measurement = run_model(client, benchmark, case, "model-a", 2)
+    measurement = run_model(
+        OllamaBackend(benchmark, client), benchmark, case, "model-a", 2
+    )
 
     assert measurement.case_id == "case-123"
     assert measurement.is_correct is True
@@ -193,8 +195,8 @@ def test_execute_benchmark_runs_each_case_model_and_repetition() -> None:
     ]
 
     measurements = execute_benchmark(
-        client,
-        make_benchmark(repetitions=2, mode="cold"),
+        OllamaBackend(benchmark := make_benchmark(repetitions=2, mode="cold"), client),
+        benchmark,
         cases,
     )
 
@@ -214,7 +216,7 @@ def test_cold_execution_orders_lifecycle_and_measurements() -> None:
     ]
     benchmark = make_benchmark(repetitions=2, mode="cold")
 
-    measurements = execute_benchmark(client, benchmark, cases)
+    measurements = execute_benchmark(OllamaBackend(benchmark, client), benchmark, cases)
 
     assert [
         (request["json"]["model"], request["json"].get("prompt", "unload"))
@@ -262,7 +264,7 @@ def test_warm_execution_orders_warmups_measurements_and_cleanup() -> None:
     ]
     benchmark = make_benchmark(mode="warm", warmup_runs=2)
 
-    measurements = execute_benchmark(client, benchmark, cases)
+    measurements = execute_benchmark(OllamaBackend(benchmark, client), benchmark, cases)
 
     assert [
         (request["json"]["model"], request["json"].get("prompt", "unload"))
@@ -318,7 +320,9 @@ def test_warm_cleanup_runs_after_inference_failure() -> None:
     cases = [BenchmarkCase(id="one", input="First", expected="yes")]
 
     with pytest.raises(RuntimeError, match="inference failed"):
-        execute_benchmark(client, make_benchmark(), cases)
+        execute_benchmark(
+            OllamaBackend(benchmark := make_benchmark(), client), benchmark, cases
+        )
 
     assert [request["json"] for request in client.requests] == [
         {"model": "model-a", "keep_alive": 0},
@@ -358,7 +362,9 @@ def test_cleanup_failure_does_not_replace_inference_error() -> None:
     cases = [BenchmarkCase(id="one", input="First", expected="yes")]
 
     with pytest.raises(RuntimeError) as raised:
-        execute_benchmark(client, make_benchmark(), cases)
+        execute_benchmark(
+            OllamaBackend(benchmark := make_benchmark(), client), benchmark, cases
+        )
 
     assert raised.value is inference_error
     assert client.requests[-1]["json"] == {
@@ -375,7 +381,9 @@ def test_client_timing_excludes_lifecycle_and_warmups(
     client = StubClient(["warmup", "yes", "warmup", "yes"])
     cases = [BenchmarkCase(id="one", input="First", expected="yes")]
 
-    measurements = execute_benchmark(client, make_benchmark(), cases)
+    measurements = execute_benchmark(
+        OllamaBackend(benchmark := make_benchmark(), client), benchmark, cases
+    )
 
     assert [item.client_duration_ns for item in measurements] == [50, 70]
 

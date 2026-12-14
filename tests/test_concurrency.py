@@ -4,6 +4,7 @@ from threading import Event, Lock
 from typing import Any
 
 from themis.config import BenchmarkCase, BenchmarkSpec
+from themis.ollama import OllamaBackend
 from themis.persistence import RunManifest, RunPersistence, load_trial_records
 from themis.reporting import BenchmarkReport, build_benchmark_report
 from themis.runner import (
@@ -164,7 +165,7 @@ def test_concurrent_warm_execution_is_bounded_ordered_and_model_isolated() -> No
     records: list[TrialRecord] = []
 
     measurements = execute_benchmark(
-        client,
+        OllamaBackend(benchmark, client),
         benchmark,
         make_cases(),
         record_trial=records.append,
@@ -194,7 +195,9 @@ def test_concurrency_one_preserves_submission_and_completion_order() -> None:
     benchmark = make_benchmark(concurrency=1)
     client = CoordinatedClient(benchmark.execution.warmup_runs, 1)
 
-    measurements = execute_benchmark(client, benchmark, make_cases())
+    measurements = execute_benchmark(
+        OllamaBackend(benchmark, client), benchmark, make_cases()
+    )
 
     assert [measurement.sequence_index for measurement in measurements] == list(
         range(1, 7)
@@ -222,7 +225,7 @@ def test_concurrent_trials_are_durable_jsonl_in_sequence_order(tmp_path: Path) -
     client = CoordinatedClient(benchmark.execution.warmup_runs, 2)
 
     execute_benchmark(
-        client,
+        OllamaBackend(benchmark, client),
         benchmark,
         cases,
         record_trial=store.append_trial,
@@ -327,7 +330,7 @@ def test_sweep_runs_each_model_and_level_with_separate_lifecycle() -> None:
     records: list[TrialRecord] = []
 
     measurements = execute_benchmark(
-        client,
+        OllamaBackend(benchmark, client),
         benchmark,
         make_cases(),
         record_trial=records.append,
@@ -392,7 +395,7 @@ def test_sweep_summaries_reports_and_round_trips_are_per_level(tmp_path: Path) -
     records: list[TrialRecord] = []
     wall_durations: dict[tuple[str, int], int] = {}
     measurements = execute_benchmark(
-        client,
+        OllamaBackend(benchmark, client),
         benchmark,
         cases,
         record_trial=records.append,

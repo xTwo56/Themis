@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from string import Formatter
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import (
@@ -33,6 +33,29 @@ class ResourceConfig(StrictModel):
     enabled: bool = False
     sample_interval_seconds: float = Field(default=0.5, gt=0.0)
     gpu_provider: Literal["none", "auto", "nvidia", "amd"] = "none"
+
+
+class OllamaBackendConfig(StrictModel):
+    type: Literal["ollama"] = "ollama"
+
+
+class OpenAICompatibleBackendConfig(StrictModel):
+    type: Literal["openai_compatible"]
+    base_url: HttpUrl
+    api_key_env: str | None = Field(default=None, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+    @field_validator("base_url")
+    @classmethod
+    def base_url_has_no_query_or_fragment(cls, url: HttpUrl) -> HttpUrl:
+        if url.query is not None or url.fragment is not None:
+            raise ValueError("backend base URL must not contain a query or fragment")
+        return url
+
+
+BackendConfig = Annotated[
+    OllamaBackendConfig | OpenAICompatibleBackendConfig,
+    Field(discriminator="type"),
+]
 
 
 class ExecutionConfig(StrictModel):
@@ -113,6 +136,7 @@ class BenchmarkSpec(StrictModel):
     scorer: Literal["classification"]
     response_mode: Literal["buffered", "streaming"] = "buffered"
     resources: ResourceConfig = Field(default_factory=ResourceConfig)
+    backend: BackendConfig = Field(default_factory=OllamaBackendConfig)
     ollama_base_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")
     request_timeout_seconds: float = Field(default=60.0, gt=0.0)
 
@@ -153,13 +177,11 @@ class BenchmarkSpec(StrictModel):
             raise ValueError("Ollama base URL must not contain a query or fragment")
         return url
 
-    @property
-    def ollama_generate_url(self) -> str:
-        return f"{str(self.ollama_base_url).rstrip('/')}/api/generate"
-
-    @property
-    def ollama_version_url(self) -> str:
-        return f"{str(self.ollama_base_url).rstrip('/')}/api/version"
+    @model_validator(mode="after")
+    def backend_supports_execution_mode(self) -> "BenchmarkSpec":
+        if self.backend.type == "openai_compatible" and self.execution.mode == "cold":
+            raise ValueError("openai_compatible backend does not support cold mode")
+        return self
 
 
 class BenchmarkCase(StrictModel):
