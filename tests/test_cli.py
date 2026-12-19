@@ -5,12 +5,13 @@ import httpx
 import pytest
 import yaml
 
-from themis import cli, sweep
+from themis import cli, persistence, sweep
 from themis.config import load_sweep
 from themis.persistence import load_run_manifest, load_trial_records
 from themis.planning import plan_sweep
 from themis.reporting import BenchmarkReport
 from themis.runner import BenchmarkResult
+from themis.sweep_reporting import SweepReport, generate_stored_sweep_report
 
 
 class StubResponse:
@@ -388,6 +389,10 @@ def read_sweep(directory: Path) -> sweep.SweepManifest:
     )
 
 
+def read_sweep_report(directory: Path) -> SweepReport:
+    return SweepReport.model_validate_json((directory / "report.json").read_bytes())
+
+
 def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -415,6 +420,10 @@ def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
     )
     manifest = read_sweep(directory)
     assert manifest.status == "completed"
+    aggregate = read_sweep_report(directory)
+    assert aggregate.sweep_id == manifest.sweep_id
+    assert aggregate.status == "completed"
+    assert len(aggregate.candidates) == len(plan.candidates)
     assert len({c.run_id for c in manifest.candidates}) == 4
     requests = [
         request["json"] for request in client.requests if request["method"] == "POST"
@@ -446,8 +455,83 @@ def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
         report = BenchmarkReport.model_validate_json((run / "report.json").read_bytes())
         assert report.run_id == candidate.run_id
         assert report.groups[0].total_trial_count == 2
+        summary = aggregate.candidates[index]
+        assert summary.candidate_id == planned.candidate_id
+        assert summary.parameters == planned.parameters
+        assert summary.run_id == candidate.run_id
+        assert summary.status == "completed"
+        assert summary.groups == report.groups
+        assert summary.groups[0].ttft_ns is None
     assert cli.main(["resume", str(directory)]) == 1
     assert "not resumable" in capsys.readouterr().err
+
+
+def test_sweep_report_offline_regeneration_is_deterministic_and_read_only_for_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_sweep(tmp_path)
+    root = tmp_path / "results"
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: StubClient())
+    assert cli.main(["run", str(config), "--output", str(root)]) == 0
+    directory = Path(capsys.readouterr().out.strip())
+    report = directory / "report.json"
+    original = report.read_bytes()
+    candidate = read_sweep(directory).candidates[0]
+    child = directory / candidate.run_id
+    (child / "report.json").write_text("stale report")
+    (tmp_path / "cases.jsonl").write_text("invalid dataset")
+    config.write_text("invalid: changed")
+    before = {p: p.read_bytes() for p in directory.glob("*/*") if p.is_file()}
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("opened backend")
+    )
+    report.write_text("stale aggregate")
+    replacements = []
+    replace = persistence.os.replace
+
+    def track_replace(source: Path, destination: Path) -> None:
+        assert source.parent == directory and source != report
+        replacements.append(destination)
+        replace(source, destination)
+
+    monkeypatch.setattr(persistence.os, "replace", track_replace)
+    assert cli.main(["report", str(directory)]) == 0
+    assert replacements == [report]
+    output = capsys.readouterr().out
+    assert candidate.candidate_id in output and "temperature=0.5" in output
+    assert "second [warm]" in output and "TTFT median/p95 (ms)=n/a" in output
+    assert report.read_bytes() == original
+    assert generate_stored_sweep_report(directory) == read_sweep_report(directory)
+    assert {p: p.read_bytes() for p in before} == before
+
+    (child / "trials.jsonl").write_text("{")
+    assert cli.main(["report", str(directory)]) == 1
+    assert "line 1" in capsys.readouterr().err
+    assert report.read_bytes() == original
+    assert replacements == [report]
+
+
+def test_sweep_setup_failure_reports_unmeasured_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_sweep(tmp_path)
+    root = tmp_path / "results"
+
+    def unavailable(_: object) -> None:
+        raise RuntimeError("backend unavailable")
+
+    monkeypatch.setattr(cli, "create_ollama_client", unavailable)
+    assert cli.main(["run", str(config), "--output", str(root)]) == 1
+    assert "backend unavailable" in capsys.readouterr().err
+    (directory,) = root.iterdir()
+    report = read_sweep_report(directory)
+    assert report.status == "failed"
+    first, *remaining = report.candidates
+    assert first.status == "failed" and not (directory / first.run_id).exists()
+    assert all(c.status == "pending" for c in remaining)
+    assert cli.main(["report", str(directory)]) == 0
+    assert "failure rate=n/a" in capsys.readouterr().out
+    assert read_sweep_report(directory) == report
 
 
 def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
@@ -485,6 +569,12 @@ def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
     partial = runs[1] / "trials.jsonl"
     assert len(load_trial_records(partial)) == 1
     assert not runs[2].exists()
+    snapshot = read_sweep_report(directory)
+    assert snapshot.status == "interrupted"
+    assert [c.status for c in snapshot.candidates] == [
+        c.status for c in interrupted.candidates
+    ]
+    assert [c.groups[0].total_trial_count for c in snapshot.candidates] == [2, 1, 0, 0]
     path.write_text("invalid: changed")
     assert cli.main(["resume", str(directory)]) == 130
     assert read_sweep(directory).status == "interrupted"
@@ -504,6 +594,10 @@ def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
     # Eight prompts before the last resume, three fresh warm-ups, five missing trials.
     assert client.prompts == 16
     assert all((run / "report.json").is_file() for run in runs)
+    resumed = read_sweep_report(directory)
+    assert resumed.status == "completed"
+    assert all(c.groups[0].total_trial_count == 2 for c in resumed.candidates)
+    assert resumed.candidates[0] == snapshot.candidates[0]
 
 
 def test_sweep_resume_after_child_completion_does_not_rerun_child(
@@ -575,6 +669,21 @@ def test_sweep_failure_is_terminal_and_retains_failed_trial(
     assert (directory / manifest.candidates[0].run_id / "result.json").exists()
     failed = directory / manifest.candidates[1].run_id
     assert load_trial_records(failed / "trials.jsonl")[0].status == "failed"
+    report = read_sweep_report(directory)
+    assert report.status == "failed"
+    assert [c.status for c in report.candidates] == [
+        c.status for c in manifest.candidates
+    ]
+    failure = report.candidates[1].groups[0]
+    assert failure.failed_trial_count == 1 and failure.failure_rate == 1
+    assert failure.scoring is None and failure.client_duration_ns is None
+    pending = report.candidates[2].groups[0]
+    assert pending.model_name == "first"
+    assert pending.total_trial_count == 0 and pending.failure_rate is None
+    assert (
+        pending.resource_summary is None
+        and pending.achieved_requests_per_second is None
+    )
     assert cli.main(["resume", str(directory)]) == 1
     assert sum(r["method"] == "GET" for r in client.requests) == 2
 

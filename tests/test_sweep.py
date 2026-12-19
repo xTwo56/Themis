@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -5,7 +6,12 @@ import yaml
 from pydantic import ValidationError
 
 from themis.config import BenchmarkSpec, SweepSpec, load_benchmark, load_sweep
-from themis.planning import ExperimentPlan, plan_sweep
+from themis.persistence import RunPersistence
+from themis.planning import ExperimentPlan, plan_sweep, prepare_sweep
+from themis.resources import GpuDeviceSample, ResourceSample
+from themis.runner import ModelMeasurement, TrialRecord
+from themis.sweep_manifest import CandidateRun, SweepManifest
+from themis.sweep_reporting import generate_stored_sweep_report
 
 
 def write_sweep(
@@ -196,6 +202,112 @@ def write_cases(root: Path) -> Path:
         encoding="utf-8",
     )
     return dataset
+
+
+def test_report_keeps_each_candidate_and_phase_statistically_independent(
+    tmp_path: Path,
+) -> None:
+    path = write_sweep(
+        tmp_path,
+        [{"name": "temperature", "values": [1, 0]}],
+        repetitions=1,
+        client_concurrency=2,
+        request_rate_per_second=3.0,
+    )
+    write_cases(tmp_path)
+    sweep = load_sweep(path)
+    sweep.base_benchmark.resources.enabled = True
+    plan, dataset = prepare_sweep(sweep)
+    candidates = []
+    start = datetime.now(UTC)
+    for index, item in enumerate(plan.candidates):
+        candidate = CandidateRun(
+            **item.model_dump(), run_id=f"child-{index}", status="completed"
+        )
+        candidates.append(candidate)
+        store = RunPersistence.create(
+            tmp_path, item.benchmark, dataset.root, "offline", run_id=candidate.run_id
+        )
+        for model_index, model in enumerate(item.benchmark.models):
+            scale = (index + 1) * (model_index + 1)
+            for i, case in enumerate(dataset.root):
+                measurement = ModelMeasurement(
+                    model_name=model,
+                    case_id=case.id,
+                    repetition=1,
+                    sequence_index=model_index * 2 + i + 1,
+                    client_concurrency=2,
+                    request_rate_per_second=3.0,
+                    scheduled_offset_ns=i * 333333333,
+                    scheduling_delay_ns=0,
+                    response_text="yes",
+                    raw_response={},
+                    is_correct=i >= index,
+                    score=float(i >= index),
+                    client_duration_ns=scale * (10, 90)[i],
+                    ttft_ns=scale * (2, 6)[i],
+                    output_token_count=scale * (2, 6)[i],
+                    output_duration_ns=(1, 3)[i] * 1_000_000_000,
+                )
+                store.append_trial(
+                    TrialRecord(
+                        schema_version="1.0",
+                        status="succeeded",
+                        execution_mode="warm",
+                        started_at=start,
+                        finished_at=start + timedelta(seconds=1),
+                        measurement=measurement,
+                        **measurement.model_dump(include=set(TrialRecord.model_fields)),
+                    )
+                )
+        if index == 0:
+            store.append_resource(
+                ResourceSample(
+                    schema_version="1.0",
+                    timestamp=start,
+                    model_name="second",
+                    client_concurrency=2,
+                    request_rate_per_second=3.0,
+                    system_cpu_percent=55,
+                    system_ram_used_bytes=123,
+                    process_rss_bytes=45,
+                    gpu_devices=[
+                        GpuDeviceSample(
+                            device_id="0",
+                            name="test",
+                            utilization_percent=25,
+                            vram_used_bytes=100,
+                            vram_total_bytes=256,
+                        )
+                    ],
+                )
+            )
+        store.mark_completed()
+    manifest = SweepManifest(
+        schema_version="1.0",
+        sweep_id="example",
+        status="completed",
+        dataset=dataset,
+        candidates=candidates,
+    )
+    (tmp_path / "sweep.json").write_text(manifest.model_dump_json())
+
+    report = generate_stored_sweep_report(tmp_path)
+    groups = [g for candidate in report.candidates for g in candidate.groups]
+    assert [g.model_name for g in groups] == ["second", "first"] * 2
+    assert all(
+        g.client_concurrency == 2 and g.offered_requests_per_second == 3 for g in groups
+    )
+    assert [g.client_duration_ns.median for g in groups] == [50, 100, 100, 200]
+    assert [g.client_duration_ns.p95 for g in groups] == [90, 180, 180, 360]
+    assert [g.ttft_ns.median for g in groups] == [4, 8, 8, 16]
+    assert [g.ttft_ns.p95 for g in groups] == [6, 12, 12, 24]
+    assert [g.scoring.mean_score for g in groups] == [1, 1, 0.5, 0.5]
+    assert [g.output_tokens_per_second for g in groups] == [2, 4, 4, 8]
+    assert all(g.prompt_tokens_per_second is None for g in groups)
+    assert groups[0].resource_summary.system_cpu_percent.mean == 55
+    assert groups[0].resource_summary.gpu_devices[0].vram_used_bytes.peak == 100
+    assert all(g.resource_summary is None for g in groups[1:])
 
 
 def test_plan_order_model_selection_and_trial_counts(tmp_path: Path) -> None:

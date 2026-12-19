@@ -31,7 +31,9 @@ from themis.reporting import (
     generate_stored_run_report,
     render_benchmark_report,
 )
-from themis.sweep import SWEEP_MANIFEST, resume_sweep, run_sweep
+from themis.sweep import resume_sweep, run_sweep
+from themis.sweep_manifest import SWEEP_MANIFEST
+from themis.sweep_reporting import render_sweep_report, write_sweep_report
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,9 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     report_parser = subparsers.add_parser(
         "report",
-        help="regenerate a report from a stored run",
+        help="regenerate a report from a stored run or sweep",
     )
-    report_parser.add_argument("run_directory", type=Path, help="stored run directory")
+    report_parser.add_argument(
+        "directory", type=Path, help="stored run or sweep directory"
+    )
     compare_parser = subparsers.add_parser(
         "compare",
         help="compare a candidate run with a stored baseline",
@@ -121,6 +125,8 @@ def _run(config_path: Path, output_root: Path) -> Path:
 
 
 def _report(run_directory: Path) -> str:
+    if _is_sweep(run_directory):
+        return render_sweep_report(write_sweep_report(run_directory))
     report = generate_stored_run_report(run_directory)
     export_benchmark_report(report, run_directory)
     return render_benchmark_report(report)
@@ -130,7 +136,7 @@ def _progress(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _resume(run_directory: Path) -> Path:
+def _is_sweep(run_directory: Path) -> bool:
     benchmark_manifest = run_directory / "manifest.json"
     sweep_manifest = run_directory / SWEEP_MANIFEST
     if sweep_manifest.is_file():
@@ -138,10 +144,16 @@ def _resume(run_directory: Path) -> Path:
             raise ValueError(
                 "ambiguous directory: both manifest.json and sweep.json exist"
             )
-        return resume_sweep(run_directory, _backend_session, _progress)
+        return True
     if not benchmark_manifest.is_file():
         raise ValueError(f"expected manifest.json or sweep.json in {run_directory}")
-    manifest = load_run_manifest(benchmark_manifest)
+    return False
+
+
+def _resume(run_directory: Path) -> Path:
+    if _is_sweep(run_directory):
+        return resume_sweep(run_directory, _backend_session, _progress)
+    manifest = load_run_manifest(run_directory / "manifest.json")
     if manifest.status != "interrupted":
         raise ValueError(f"run status {manifest.status!r} is not resumable")
     with _backend_session(manifest.benchmark_spec) as backend:
@@ -169,7 +181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "run":
             print(_run(args.config, args.output))
         elif args.command == "report":
-            print(_report(args.run_directory))
+            print(_report(args.directory))
         elif args.command == "compare":
             rendered, violated = _compare(
                 args.baseline_run,

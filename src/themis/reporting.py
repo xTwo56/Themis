@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from themis.config import ScorerConfig, StrictModel
+from themis.config import BenchmarkSpec, ScorerConfig, StrictModel
 from themis.persistence import (
     RunManifest,
     atomic_write_text,
@@ -306,13 +306,12 @@ def _peak_in_flight(records: list[TrialRecord]) -> int:
     return peak
 
 
-def build_benchmark_report(
-    manifest: RunManifest,
+def build_model_groups(
+    benchmark: BenchmarkSpec,
     records: list[TrialRecord],
     resource_samples: list[ResourceSample] | None = None,
-    *,
-    generated_at: datetime | None = None,
-) -> BenchmarkReport:
+) -> list[ModelModeReport]:
+    """Summarize one configuration, including phases with no records yet."""
     resource_summaries = {
         (
             summary.model_name,
@@ -322,38 +321,34 @@ def build_benchmark_report(
         for summary in aggregate_resources(resource_samples or [])
     }
     grouped: dict[tuple[str, str, int], list[TrialRecord]] = defaultdict(list)
-    configured_mode = manifest.benchmark_spec.execution.mode
-    for model_name in manifest.benchmark_spec.models:
-        for (
-            client_concurrency
-        ) in manifest.benchmark_spec.execution.resolved_client_concurrency_levels:
+    configured_mode = benchmark.execution.mode
+    levels = benchmark.execution.resolved_client_concurrency_levels
+    for model_name in benchmark.models:
+        for client_concurrency in levels:
             grouped[(model_name, configured_mode, client_concurrency)]
     for record in sorted(records, key=lambda item: item.sequence_index):
         record_concurrency = record.client_concurrency
         if record_concurrency is None:
-            configured_levels = (
-                manifest.benchmark_spec.execution.resolved_client_concurrency_levels
-            )
-            record_concurrency = configured_levels[0]
+            record_concurrency = levels[0]
         grouped[(record.model_name, record.execution_mode, record_concurrency)].append(
             record
         )
 
-    groups = [
+    return [
         _group_report(
             model_name,
             execution_mode,
             client_concurrency,
             group_records,
-            manifest.benchmark_spec.execution.request_rate_per_second,
+            benchmark.execution.request_rate_per_second,
             resource_summaries.get(
                 (
                     model_name,
                     client_concurrency,
-                    manifest.benchmark_spec.execution.request_rate_per_second,
+                    benchmark.execution.request_rate_per_second,
                 )
             ),
-            manifest.benchmark_spec.scorer,
+            benchmark.scorer,
         )
         for (
             model_name,
@@ -361,13 +356,22 @@ def build_benchmark_report(
             client_concurrency,
         ), group_records in grouped.items()
     ]
+
+
+def build_benchmark_report(
+    manifest: RunManifest,
+    records: list[TrialRecord],
+    resource_samples: list[ResourceSample] | None = None,
+    *,
+    generated_at: datetime | None = None,
+) -> BenchmarkReport:
     return BenchmarkReport(
         schema_version="1.0",
         run_id=manifest.run_id,
         run_status=manifest.status,
         benchmark_name=manifest.benchmark_spec.name,
         generated_at=generated_at or datetime.now(UTC),
-        groups=groups,
+        groups=build_model_groups(manifest.benchmark_spec, records, resource_samples),
     )
 
 

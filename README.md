@@ -110,6 +110,17 @@ Progress goes to stderr. The sweep directory contains `sweep.json` with the
 dataset, resolved configurations, statuses and child run IDs. Each run ID
 names a separate benchmark directory inside the sweep directory.
 
+The sweep's `report.json` lists candidates in plan order, including their
+parameters, statuses, and per-model execution phases. Scores, latency and
+TTFT percentiles, throughput, failure rates, and resource summaries are
+computed independently for each phase of each candidate. Unavailable
+measurements are `null`. Regenerate the report offline from the sweep
+manifest and child records, including after an interruption or failure:
+
+```bash
+uv run --frozen themis report results/<sweep-id>
+```
+
 ### Resuming interrupted work
 
 Use `themis resume <directory>` with the stored directory, not the original
@@ -255,5 +266,6 @@ uv run --frozen ruff format --check src tests trials
 
 ## Current scope
 
-`themis report` and `themis compare` operate on individual benchmark runs.
-For sweep candidates, pass their child run directories, not the sweep parent.
+`themis report` accepts a sweep or an individual benchmark directory.
+`themis compare` compares individual runs; pass child run directories to
+compare two sweep candidates.

@@ -473,6 +473,15 @@ def validate_resume_artifacts(
         if dataset_fingerprint(current_dataset) != expected_fingerprint:
             raise ValueError("configured dataset fingerprint has changed")
 
+    return validate_stored_trials(manifest, records, resources)
+
+
+def validate_stored_trials(
+    manifest: RunManifest,
+    records: list[TrialRecord],
+    resources: list[ResourceSample],
+) -> set[int]:
+    """Check trial identities using only the persisted plan."""
     plan = reconstruct_trial_plan(manifest)
     completed: set[int] = set()
     known_segments = {segment.id for segment in manifest.execution_segments} or {

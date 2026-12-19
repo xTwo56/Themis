@@ -1,20 +1,11 @@
 """Sequential execution and recovery of a planned benchmark sweep."""
 
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
-from typing import Literal, Self
-
-from pydantic import Field, model_validator
 
 from themis.backend import InferenceBackend
-from themis.config import (
-    BenchmarkDataset,
-    BenchmarkSpec,
-    LoadedSweep,
-    StrictModel,
-    load_sweep,
-)
+from themis.config import BenchmarkSpec, LoadedSweep, load_sweep
 from themis.persistence import (
     ResumeLock,
     atomic_write_text,
@@ -24,66 +15,22 @@ from themis.persistence import (
     resume_persisted_benchmark,
     run_resolved_benchmark,
 )
-from themis.planning import ExperimentCandidate, candidate_id, prepare_sweep
+from themis.planning import prepare_sweep
 from themis.reporting import export_benchmark_report, generate_stored_run_report
+from themis.sweep_manifest import (
+    SWEEP_MANIFEST,
+    CandidateRun,
+    SweepManifest,
+    load_candidate_manifest,
+    load_sweep_manifest,
+)
+from themis.sweep_reporting import write_sweep_report
 
 BackendSession = Callable[[BenchmarkSpec], AbstractContextManager[InferenceBackend]]
-SweepStatus = Literal["running", "interrupted", "completed", "failed"]
-SWEEP_MANIFEST = "sweep.json"
-
-
-class CandidateRun(ExperimentCandidate):
-    # The run ID is also the relative directory name, reserved before execution.
-    run_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-    status: SweepStatus | Literal["pending"] = "pending"
-
-
-class SweepManifest(StrictModel):
-    schema_version: Literal["1.0"]
-    sweep_id: str
-    status: SweepStatus
-    dataset: BenchmarkDataset
-    candidates: list[CandidateRun] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def validate_plan(self) -> Self:
-        if len({c.run_id for c in self.candidates}) != len(self.candidates):
-            raise ValueError("duplicate sweep run ID")
-        if len({c.candidate_id for c in self.candidates}) != len(self.candidates):
-            raise ValueError("duplicate sweep candidate ID")
-        fingerprint = dataset_fingerprint(self.dataset)
-        for candidate in self.candidates:
-            spec = candidate.benchmark
-            if candidate_id(spec, fingerprint) != candidate.candidate_id:
-                raise ValueError(
-                    "sweep configuration or dataset does not match candidate ID"
-                )
-            if spec.execution.client_concurrency_levels is not None:
-                raise ValueError("a sweep cannot nest client_concurrency_levels")
-            trials = (
-                len(spec.models) * len(self.dataset.root) * spec.execution.repetitions
-            )
-            if candidate.measured_trial_count != trials:
-                raise ValueError("sweep candidate trial count does not match its plan")
-        return self
 
 
 def _save(directory: Path, manifest: SweepManifest) -> None:
     atomic_write_text(directory / SWEEP_MANIFEST, manifest.model_dump_json(indent=2))
-
-
-def _child_status(
-    directory: Path, candidate: CandidateRun, fingerprint: str
-) -> SweepStatus:
-    child = load_run_manifest(directory / candidate.run_id / "manifest.json")
-    if (
-        child.run_id != candidate.run_id
-        or child.benchmark_spec.model_dump() != candidate.benchmark.model_dump()
-        or child.dataset_fingerprint != fingerprint
-        or dataset_fingerprint(child.dataset) != fingerprint
-    ):
-        raise ValueError(f"run {candidate.run_id} does not match its sweep candidate")
-    return child.status
 
 
 def _execute(
@@ -149,7 +96,12 @@ def _execute(
                     "failed" if isinstance(error, Exception) else "pending"
                 )
         _save(directory, manifest)
+        # A partial report must not mask the execution failure or interruption.
+        with suppress(Exception):
+            write_sweep_report(directory)
         raise
+    # Reporting failures cannot change the durable execution outcome.
+    write_sweep_report(directory)
     return directory
 
 
@@ -184,9 +136,7 @@ def resume_sweep(
     progress: Callable[[str], None],
 ) -> Path:
     with ResumeLock(directory):
-        manifest = SweepManifest.model_validate_json(
-            (directory / SWEEP_MANIFEST).read_text(encoding="utf-8")
-        )
+        manifest = load_sweep_manifest(directory)
         if manifest.status != "interrupted":
             raise ValueError(f"sweep status {manifest.status!r} is not resumable")
         fingerprint = dataset_fingerprint(manifest.dataset)
@@ -198,7 +148,7 @@ def resume_sweep(
                         f"unexpected run directory for pending candidate: {run}"
                     )
                 continue
-            status = _child_status(directory, candidate, fingerprint)
+            status = load_candidate_manifest(directory, candidate, fingerprint).status
             if status not in ("completed", "interrupted") or (
                 candidate.status == "completed" and status != "completed"
             ):
