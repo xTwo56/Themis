@@ -23,7 +23,6 @@ from themis.config import (
     CandidateBenchmarkSpec,
     StrictModel,
     load_benchmark,
-    load_dataset,
 )
 from themis.resources import (
     GPU_COMMAND_TIMEOUT_SECONDS,
@@ -39,6 +38,7 @@ from themis.resources import (
     run_gpu_command,
 )
 from themis.scoring import Scorer, ScorerIdentity, create_scorer
+from themis.workload import load_cases
 
 
 # measures individual case for a model
@@ -1050,7 +1050,7 @@ def run_benchmark(
 ) -> BenchmarkResult:
     started_at = datetime.now(UTC)
     benchmark = load_benchmark(benchmark_path)
-    cases = load_dataset(Path(benchmark.dataset), benchmark.scorer)
+    cases = load_cases(benchmark)
     model_wall_durations_ns: dict[tuple[str, int], int] = {}
     model_peak_in_flight: dict[tuple[str, int], int] = {}
     resource_samples: list[ResourceSample] = []

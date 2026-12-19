@@ -5,6 +5,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from themis import workload
 from themis.config import BenchmarkSpec, SweepSpec, load_benchmark, load_sweep
 from themis.persistence import RunPersistence
 from themis.planning import ExperimentPlan, plan_sweep, prepare_sweep
@@ -118,6 +119,10 @@ def test_sweep_loads_base_and_inherits_unspecified_settings(
         ("context_length", [1.0]),
         ("max_output_tokens", [-1]),
         ("max_output_tokens", ["8"]),
+        ("workload.target_input_tokens", [0]),
+        ("workload.target_input_tokens", [False]),
+        ("target_input_tokens", [1, 1]),
+        ("target_input_tokens", [1.5]),
         ("temperature", [-0.1]),
         ("temperature", [True]),
         ("temperature", [float("nan")]),
@@ -202,6 +207,101 @@ def write_cases(root: Path) -> Path:
         encoding="utf-8",
     )
     return dataset
+
+
+def synthetic_sweep(root: Path) -> Path:
+    path = write_sweep(
+        root,
+        [
+            {"name": "workload.target_input_tokens", "values": [32, 16]},
+            {"name": "max_output_tokens", "values": [4, 8]},
+        ],
+    )
+    base = root / "bench" / "base.yaml"
+    document = yaml.safe_load(base.read_text())
+    del document["dataset"]
+    document["workload"] = {
+        "type": "synthetic",
+        "target_input_tokens": 16,
+        "seed": 42,
+        "case_count": 2,
+    }
+    document["prompt_template"] = "Last word: {input}"
+    base.write_text(yaml.safe_dump(document))
+    return path
+
+
+def test_synthetic_sweep_reuses_inputs_and_stable_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sweep = load_sweep(synthetic_sweep(tmp_path))
+    generated = []
+    generate = workload.generate_synthetic_cases
+
+    def track(settings):
+        generated.append(settings.target_input_tokens)
+        return generate(settings)
+
+    monkeypatch.setattr(workload, "generate_synthetic_cases", track)
+    plan, datasets = prepare_sweep(sweep)
+    assert generated == [32, 16]
+    assert len(datasets) == 2
+    assert plan.total_measured_trials == 48
+    assert [list(c.parameters.values()) for c in plan.candidates] == [
+        [32, 4],
+        [32, 8],
+        [16, 4],
+        [16, 8],
+    ]
+    ids = {c.candidate_id for c in plan.candidates}
+    assert len(ids) == 4
+    for candidate in plan.candidates:
+        cases = datasets[candidate.dataset_fingerprint].root
+        assert len(cases) == 2
+        for case in cases:
+            assert (
+                len(case.input.split())
+                == candidate.benchmark.workload.target_input_tokens
+            )
+            assert case.expected == case.input.split()[-1]
+    assert prepare_sweep(sweep) == (plan, datasets)
+    sweep.parameters.reverse()
+    assert {c.candidate_id for c in plan_sweep(sweep).candidates} == ids
+    sweep.base_benchmark.workload.seed += 1
+    assert ids.isdisjoint(c.candidate_id for c in plan_sweep(sweep).candidates)
+
+
+def test_length_sweep_requires_synthetic_and_unique_axes(tmp_path: Path) -> None:
+    path = write_sweep(tmp_path, [{"name": "target_input_tokens", "values": [8]}])
+    with pytest.raises(ValidationError, match="requires a synthetic workload"):
+        load_sweep(path)
+    with pytest.raises(ValidationError, match="unique"):
+        SweepSpec.model_validate(
+            {
+                "benchmark": "base.yaml",
+                "parameters": [
+                    {"name": "target_input_tokens", "values": [4]},
+                    {"name": "workload.target_input_tokens", "values": [8]},
+                ],
+            }
+        )
+
+
+def test_context_budget_checks_formatted_prompts_and_reused_inputs(
+    tmp_path: Path,
+) -> None:
+    sweep = load_sweep(synthetic_sweep(tmp_path))
+    # 32 input units, 11 prompt bytes, 4 uncertainty units and up to 8 output tokens.
+    sweep.base_benchmark.generation.context_length = 55
+    assert plan_sweep(sweep).candidate_count == 4
+    sweep.base_benchmark.generation.context_length = 54
+    with pytest.raises(
+        ValueError, match=r"invalid candidate.*32.*8.*overhead 11.*reserve 4"
+    ):
+        plan_sweep(sweep)
+    sweep.base_benchmark.prompt_template = "{input:.2}"
+    with pytest.raises(ValueError, match="preserve the full synthetic input"):
+        plan_sweep(sweep)
 
 
 def test_report_keeps_each_candidate_and_phase_statistically_independent(
@@ -305,6 +405,10 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
     assert [g.scoring.mean_score for g in groups] == [1, 1, 0.5, 0.5]
     assert [g.output_tokens_per_second for g in groups] == [2, 4, 4, 8]
     assert all(g.prompt_tokens_per_second is None for g in groups)
+    assert all(g.prompt_token_count is None for g in groups)
+    assert all(
+        g.observation_counts["prompt_token_count"].missing_count == 2 for g in groups
+    )
     assert groups[0].resource_summary.system_cpu_percent.mean == 55
     assert groups[0].resource_summary.gpu_devices[0].vram_used_bytes.peak == 100
     assert all(g.resource_summary is None for g in groups[1:])

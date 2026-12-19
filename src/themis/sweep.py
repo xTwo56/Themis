@@ -9,7 +9,6 @@ from themis.config import BenchmarkSpec, LoadedSweep, load_sweep
 from themis.persistence import (
     ResumeLock,
     atomic_write_text,
-    dataset_fingerprint,
     generate_run_id,
     load_run_manifest,
     resume_persisted_benchmark,
@@ -66,7 +65,7 @@ def _execute(
                     run_resolved_benchmark(
                         backend,
                         candidate.benchmark,
-                        manifest.dataset.root,
+                        manifest.dataset_for(candidate).root,
                         identity.version or "unknown",
                         directory,
                         run_id=candidate.run_id,
@@ -139,7 +138,6 @@ def resume_sweep(
         manifest = load_sweep_manifest(directory)
         if manifest.status != "interrupted":
             raise ValueError(f"sweep status {manifest.status!r} is not resumable")
-        fingerprint = dataset_fingerprint(manifest.dataset)
         for candidate in manifest.candidates:
             run = directory / candidate.run_id
             if candidate.status == "pending":
@@ -148,7 +146,9 @@ def resume_sweep(
                         f"unexpected run directory for pending candidate: {run}"
                     )
                 continue
-            status = load_candidate_manifest(directory, candidate, fingerprint).status
+            status = load_candidate_manifest(
+                directory, candidate, manifest.dataset_for(candidate)
+            ).status
             if status not in ("completed", "interrupted") or (
                 candidate.status == "completed" and status != "completed"
             ):

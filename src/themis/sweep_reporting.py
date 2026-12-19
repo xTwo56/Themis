@@ -5,10 +5,9 @@ from typing import Literal
 
 from pydantic import Field
 
-from themis.config import StrictModel
+from themis.config import BenchmarkDataset, StrictModel
 from themis.persistence import (
     atomic_write_text,
-    dataset_fingerprint,
     load_resource_samples,
     load_trial_records,
     validate_stored_trials,
@@ -29,6 +28,8 @@ class SweepCandidateReport(StrictModel):
     status: SweepStatus | Literal["pending"]
     parameters: dict[str, str | int | float]
     planned_trial_count: int = Field(ge=0)
+    target_input_tokens: int | None = Field(default=None, gt=0)
+    max_output_tokens: int | None = Field(default=None, gt=0)
     groups: list[ModelModeReport] = Field(min_length=1)
 
 
@@ -40,13 +41,13 @@ class SweepReport(StrictModel):
 
 
 def _candidate_report(
-    directory: Path, candidate: CandidateRun, fingerprint: str
+    directory: Path, candidate: CandidateRun, dataset: BenchmarkDataset
 ) -> SweepCandidateReport:
     run = directory / candidate.run_id
     records = []
     samples = []
     if run.exists() or candidate.status in ("completed", "interrupted"):
-        child = load_candidate_manifest(directory, candidate, fingerprint)
+        child = load_candidate_manifest(directory, candidate, dataset)
         if candidate.status not in ("running", child.status):
             raise ValueError(f"inconsistent status for run {candidate.run_id}")
         records = load_trial_records(run / "trials.jsonl")
@@ -65,12 +66,15 @@ def _candidate_report(
     for group in groups:
         if not group.total_trial_count:
             group.failure_rate = None
+    workload = candidate.benchmark.workload
     return SweepCandidateReport(
         candidate_id=candidate.candidate_id,
         run_id=candidate.run_id,
         status=candidate.status,
         parameters=candidate.parameters,
         planned_trial_count=candidate.measured_trial_count,
+        target_input_tokens=workload.target_input_tokens if workload else None,
+        max_output_tokens=candidate.benchmark.generation.max_output_tokens,
         groups=groups,
     )
 
@@ -78,12 +82,11 @@ def _candidate_report(
 def generate_stored_sweep_report(directory: Path) -> SweepReport:
     """Rebuild each candidate in plan order, without relying on cached reports."""
     manifest = load_sweep_manifest(directory)
-    fingerprint = dataset_fingerprint(manifest.dataset)
     return SweepReport(
         sweep_id=manifest.sweep_id,
         status=manifest.status,
         candidates=[
-            _candidate_report(directory, candidate, fingerprint)
+            _candidate_report(directory, candidate, manifest.dataset_for(candidate))
             for candidate in manifest.candidates
         ],
     )
@@ -110,6 +113,10 @@ def render_sweep_report(report: SweepReport) -> str:
     for candidate in report.candidates:
         parameters = ", ".join(f"{k}={v}" for k, v in candidate.parameters.items())
         lines.append(f"{candidate.candidate_id} ({candidate.status}) {parameters}")
+        lines.append(
+            f"  input target={candidate.target_input_tokens or 'n/a'}, "
+            f"output budget={candidate.max_output_tokens or 'n/a'} tokens"
+        )
         for group in candidate.groups:
             latency = group.client_duration_ns
             ttft = group.ttft_ns
@@ -131,6 +138,14 @@ def render_sweep_report(report: SweepReport) -> str:
                 f"    achieved RPS={_value(group.achieved_requests_per_second)}, "
                 f"prompt tok/s={_value(group.prompt_tokens_per_second)}, "
                 f"output tok/s={_value(group.output_tokens_per_second)}"
+            )
+            inputs = group.prompt_token_count
+            outputs = group.output_token_count
+            short = group.below_budget_sequence_indices
+            lines.append(
+                f"    mean input tokens={_value(inputs.mean if inputs else None)}, "
+                f"mean output tokens={_value(outputs.mean if outputs else None)}, "
+                f"below budget={len(short) if short is not None else 'n/a'}"
             )
             resources = group.resource_summary
             if resources:

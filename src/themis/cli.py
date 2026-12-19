@@ -16,7 +16,6 @@ from themis.config import (
     BenchmarkSpec,
     LoadedSweep,
     OpenAICompatibleBackendConfig,
-    load_dataset,
     load_run_config,
 )
 from themis.ollama import OllamaBackend, create_ollama_client
@@ -34,6 +33,7 @@ from themis.reporting import (
 from themis.sweep import resume_sweep, run_sweep
 from themis.sweep_manifest import SWEEP_MANIFEST
 from themis.sweep_reporting import render_sweep_report, write_sweep_report
+from themis.workload import load_cases
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -108,7 +108,7 @@ def _run(config_path: Path, output_root: Path) -> Path:
     if isinstance(config, LoadedSweep):
         return run_sweep(config, output_root, _backend_session, _progress)
 
-    cases = load_dataset(Path(config.dataset), config.scorer)
+    cases = load_cases(config)
     with _backend_session(config) as backend:
         identity = backend.health_check()
         _, run_directory = run_resolved_benchmark(

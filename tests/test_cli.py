@@ -5,7 +5,7 @@ import httpx
 import pytest
 import yaml
 
-from themis import cli, persistence, sweep
+from themis import cli, persistence, sweep, workload
 from themis.config import load_sweep
 from themis.persistence import load_run_manifest, load_trial_records
 from themis.planning import plan_sweep
@@ -534,10 +534,24 @@ def test_sweep_setup_failure_reports_unmeasured_phases(
     assert read_sweep_report(directory) == report
 
 
+@pytest.mark.parametrize("synthetic", [False, True])
 def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, synthetic: bool
 ) -> None:
     path = write_sweep(tmp_path)
+    if synthetic:
+        base = tmp_path / "benchmark.yaml"
+        document = yaml.safe_load(base.read_text())
+        del document["dataset"]
+        document["prompt_template"] = "Last word: {input}"
+        document["workload"] = {"type": "synthetic", "target_input_tokens": 10}
+        base.write_text(yaml.safe_dump(document))
+        path.write_text(
+            "benchmark: benchmark.yaml\nparameters:\n"
+            "  - {name: model, values: [only]}\n"
+            "  - {name: workload.target_input_tokens, values: [10, 20]}\n"
+            "  - {name: generation.max_output_tokens, values: [2, 3]}\n"
+        )
     root = tmp_path / "results"
 
     class InterruptingClient(StubClient):
@@ -576,6 +590,11 @@ def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
     ]
     assert [c.groups[0].total_trial_count for c in snapshot.candidates] == [2, 1, 0, 0]
     path.write_text("invalid: changed")
+    monkeypatch.setattr(
+        workload,
+        "generate_synthetic_cases",
+        lambda _: pytest.fail("regenerated inputs"),
+    )
     assert cli.main(["resume", str(directory)]) == 130
     assert read_sweep(directory).status == "interrupted"
     assert len(load_trial_records(partial)) == 1
@@ -598,6 +617,35 @@ def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
     assert resumed.status == "completed"
     assert all(c.groups[0].total_trial_count == 2 for c in resumed.candidates)
     assert resumed.candidates[0] == snapshot.candidates[0]
+    if synthetic:
+        assert len(completed.dataset) == 2
+        for candidate, summary in zip(
+            completed.candidates, resumed.candidates, strict=True
+        ):
+            child = load_run_manifest(directory / candidate.run_id / "manifest.json")
+            assert child.dataset == completed.dataset_for(candidate)
+            assert summary.target_input_tokens == len(
+                child.dataset.root[0].input.split()
+            )
+            assert (
+                summary.max_output_tokens
+                == child.benchmark_spec.generation.max_output_tokens
+            )
+            group = summary.groups[0]
+            assert group.prompt_token_count.mean == 3
+            assert group.output_token_count.median == 2
+            assert group.below_budget_sequence_indices == (
+                [1, 2] if summary.max_output_tokens == 3 else []
+            )
+        monkeypatch.setattr(
+            cli, "_backend_session", lambda _: pytest.fail("backend opened")
+        )
+        assert cli.main(["report", str(directory)]) == 0
+        assert read_sweep_report(directory) == resumed
+        completed.dataset_for(completed.candidates[0]).root[0].input = "changed"
+        (directory / "sweep.json").write_text(completed.model_dump_json())
+        with pytest.raises(ValueError, match="fingerprint mismatch"):
+            generate_stored_sweep_report(directory)
 
 
 def test_sweep_resume_after_child_completion_does_not_rerun_child(
@@ -680,6 +728,8 @@ def test_sweep_failure_is_terminal_and_retains_failed_trial(
     pending = report.candidates[2].groups[0]
     assert pending.model_name == "first"
     assert pending.total_trial_count == 0 and pending.failure_rate is None
+    assert pending.output_token_count is None
+    assert pending.below_budget_sequence_indices is None
     assert (
         pending.resource_summary is None
         and pending.achieved_requests_per_second is None

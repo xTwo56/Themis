@@ -34,6 +34,13 @@ class GenerationConfig(StrictModel):
     context_length: int = Field(ge=1)
 
 
+class SyntheticWorkload(StrictModel):
+    type: Literal["synthetic"] = "synthetic"
+    target_input_tokens: PositiveInt
+    case_count: PositiveInt = 1
+    seed: int = 0
+
+
 class ResourceConfig(StrictModel):
     enabled: bool = False
     sample_interval_seconds: float = Field(default=0.5, gt=0.0)
@@ -170,7 +177,12 @@ class BenchmarkSpec(StrictModel):
     prompt_template: str = Field(min_length=1)
     generation: GenerationConfig
     execution: ExecutionConfig
-    dataset: str = Field(min_length=1)
+    dataset: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
+    workload: SyntheticWorkload | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     scorer: ScorerConfig
     response_mode: Literal["buffered", "streaming"] = "buffered"
     resources: ResourceConfig = Field(default_factory=ResourceConfig)
@@ -216,6 +228,25 @@ class BenchmarkSpec(StrictModel):
         return url
 
     @model_validator(mode="after")
+    def validate_workload(self) -> Self:
+        if (self.dataset is None) == (self.workload is None):
+            raise ValueError("specify exactly one of dataset or workload")
+        if self.workload is not None:
+            if self.scorer != "classification":
+                raise ValueError(
+                    "synthetic final-word workloads require classification"
+                )
+            target = self.workload.target_input_tokens
+            if (
+                target + self.generation.max_output_tokens
+                > self.generation.context_length
+            ):
+                raise ValueError(
+                    "target_input_tokens plus max_output_tokens exceeds context_length"
+                )
+        return self
+
+    @model_validator(mode="after")
     def backend_supports_execution_mode(self) -> "BenchmarkSpec":
         if self.backend.type == "openai_compatible" and self.execution.mode == "cold":
             raise ValueError("openai_compatible backend does not support cold mode")
@@ -249,7 +280,14 @@ class ModelSweep(_SweepValues[str]):
 
 
 class IntegerSweep(_SweepValues[PositiveInt]):
-    name: Literal["context_length", "max_output_tokens", "client_concurrency"]
+    name: Literal[
+        "context_length",
+        "max_output_tokens",
+        "generation.max_output_tokens",
+        "client_concurrency",
+        "target_input_tokens",
+        "workload.target_input_tokens",
+    ]
 
 
 class TemperatureSweep(_SweepValues[Annotated[FiniteFloat, Field(ge=0)]]):
@@ -278,7 +316,7 @@ class SweepSpec(StrictModel):
     def parameter_names_are_unique(
         cls, parameters: list[SweepParameter]
     ) -> list[SweepParameter]:
-        names = [parameter.name for parameter in parameters]
+        names = [parameter.name.split(".")[-1] for parameter in parameters]
         if len(names) != len(set(names)):
             raise ValueError("sweep parameter names must be unique")
         return parameters
@@ -297,6 +335,12 @@ class LoadedSweep(SweepSpec):
         # Each value replaces one scalar, never an execution-level sweep.
         base = execution.model_dump()
         for parameter in self.parameters:
+            if (
+                parameter.name
+                in ("target_input_tokens", "workload.target_input_tokens")
+                and self.base_benchmark.workload is None
+            ):
+                raise ValueError("target_input_tokens requires a synthetic workload")
             if parameter.name in ("client_concurrency", "request_rate_per_second"):
                 for value in parameter.values:
                     try:
@@ -377,6 +421,8 @@ def load_benchmark(path: Path) -> BenchmarkSpec:
 
 def _resolve_benchmark(benchmark_path: Path, document: object) -> BenchmarkSpec:
     benchmark = BenchmarkSpec.model_validate(document)
+    if benchmark.dataset is None:
+        return benchmark
     dataset_path = Path(benchmark.dataset)
     if not dataset_path.is_absolute():
         dataset_path = benchmark_path.parent / dataset_path

@@ -4,7 +4,6 @@ import json
 from hashlib import sha256
 from itertools import product
 from math import prod
-from pathlib import Path
 
 from pydantic import Field, ValidationError
 
@@ -14,9 +13,12 @@ from themis.config import (
     CandidateBenchmarkSpec,
     LoadedSweep,
     StrictModel,
-    load_dataset,
 )
 from themis.persistence import dataset_fingerprint
+from themis.workload import load_cases, validate_context
+
+# File-backed sweeps retain their original single-dataset representation.
+SweepDatasets = BenchmarkDataset | dict[str, BenchmarkDataset]
 
 
 class ExperimentCandidate(StrictModel):
@@ -24,6 +26,9 @@ class ExperimentCandidate(StrictModel):
     parameters: dict[str, str | int | float]
     benchmark: CandidateBenchmarkSpec
     measured_trial_count: int = Field(ge=0)
+    dataset_fingerprint: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None
+    )
 
 
 class ExperimentPlan(StrictModel):
@@ -52,8 +57,11 @@ def _derive_benchmark(
     # A fresh document isolates nested settings and runs all inherited validators.
     document = base.model_dump()
     for name, value in parameters.items():
+        name = name.split(".")[-1]
         if name == "model":
             document["models"] = [value]
+        elif name == "target_input_tokens":
+            document["workload"][name] = value
         elif name in ("client_concurrency", "request_rate_per_second"):
             document["execution"][name] = value
         else:
@@ -70,8 +78,8 @@ def plan_sweep(sweep: LoadedSweep) -> ExperimentPlan:
     return plan
 
 
-def prepare_sweep(sweep: LoadedSweep) -> tuple[ExperimentPlan, BenchmarkDataset]:
-    """Keep the exact dataset used to validate and identify every candidate."""
+def prepare_sweep(sweep: LoadedSweep) -> tuple[ExperimentPlan, SweepDatasets]:
+    """Keep one validated dataset per distinct workload, independent of other axes."""
     count = prod(len(parameter.values) for parameter in sweep.parameters)
     if count > sweep.max_candidates:
         raise ValueError(
@@ -79,27 +87,42 @@ def prepare_sweep(sweep: LoadedSweep) -> tuple[ExperimentPlan, BenchmarkDataset]
         )
 
     base = sweep.base_benchmark
-    cases = load_dataset(Path(base.dataset), base.scorer)
-    dataset = BenchmarkDataset(cases)
-    fingerprint = dataset_fingerprint(dataset)
+    datasets: dict[str, BenchmarkDataset] = {}
+    fingerprints: dict[str, str] = {}
     names = [parameter.name for parameter in sweep.parameters]
     candidates = []
     for values in product(*(parameter.values for parameter in sweep.parameters)):
         parameters = dict(zip(names, values, strict=True))
         benchmark = _derive_benchmark(base, parameters)
+        workload = benchmark.workload
+        key = workload.model_dump_json() if workload else "dataset"
+        try:
+            if key not in fingerprints:
+                dataset = BenchmarkDataset(load_cases(benchmark))
+                fingerprint = dataset_fingerprint(dataset)
+                datasets[fingerprint] = dataset
+                fingerprints[key] = fingerprint
+            else:
+                fingerprint = fingerprints[key]
+                dataset = datasets[fingerprint]
+                validate_context(benchmark, dataset.root)
+        except ValueError as error:
+            raise ValueError(f"invalid candidate {parameters}: {error}") from error
         execution = benchmark.execution
         trials = (
             len(benchmark.models)
             * len(execution.resolved_client_concurrency_levels)
-            * len(cases)
+            * len(dataset.root)
             * execution.repetitions
         )
         candidates.append(
             ExperimentCandidate(
                 candidate_id=candidate_id(benchmark, fingerprint),
+                dataset_fingerprint=fingerprint if workload else None,
                 parameters=parameters,
                 benchmark=benchmark,
                 measured_trial_count=trials,
             )
         )
-    return ExperimentPlan(candidates=candidates), dataset
+    inputs = datasets if base.workload else datasets[fingerprints["dataset"]]
+    return ExperimentPlan(candidates=candidates), inputs

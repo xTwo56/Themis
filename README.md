@@ -121,6 +121,50 @@ manifest and child records, including after an interruption or failure:
 uv run --frozen themis report results/<sweep-id>
 ```
 
+### Synthetic length sweeps
+
+To use generated inputs, copy the included benchmark to `bench/length.yaml`.
+Remove `dataset`, replace `prompt_template`, and add `workload` as follows.
+Keep `scorer: classification` and the other benchmark settings.
+
+```yaml
+prompt_template: "Return only the last word: {input}"
+workload:
+  type: synthetic
+  target_input_tokens: 128
+  case_count: 2
+  seed: 42
+```
+
+Save this sweep in the repository root and use the same `themis run` command:
+
+```yaml
+benchmark: bench/length.yaml
+parameters:
+  - name: workload.target_input_tokens
+    values: [128, 512]
+  - name: max_output_tokens
+    values: [8, 32]
+```
+
+The generator draws one common color word per target input unit and expects
+the final word as the answer. The target is approximate, not a tokenizer
+count. The default seed is 0 and the default case count is 1. Each distinct
+workload is generated once and stored in the sweep manifest. Input and output
+axes accept either `target_input_tokens` and `max_output_tokens` or their
+qualified names `workload.target_input_tokens` and `generation.max_output_tokens`.
+
+Before execution, Themis checks the target plus one unit per additional
+UTF-8 byte of the formatted prompt, a 10% reserve on the target (rounded up),
+and the output budget against `generation.context_length`. This estimate
+cannot guarantee a fit for every backend. Formatting must retain the input.
+
+Each candidate reports its target and output budget. Per-model phase
+statistics use backend-reported prompt and output counts, excluding missing
+counts. `below_budget_sequence_indices` lists trials with a known output
+count strictly below the budget; it is `null` if no counts are known.
+The budget is a maximum. A short output does not establish why generation stopped.
+
 ### Resuming interrupted work
 
 Use `themis resume <directory>` with the stored directory, not the original

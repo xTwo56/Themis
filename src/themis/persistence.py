@@ -32,6 +32,7 @@ from themis.runner import (
     aggregate_quality,
     execute_benchmark,
 )
+from themis.workload import load_cases
 
 
 class RunManifest(StrictModel):
@@ -465,10 +466,10 @@ def validate_resume_artifacts(
     expected_fingerprint = dataset_fingerprint(manifest.dataset)
     if manifest.dataset_fingerprint not in (None, expected_fingerprint):
         raise ValueError("persisted dataset fingerprint does not match the manifest")
-    dataset_path = Path(manifest.benchmark_spec.dataset)
-    if dataset_path.exists():
+    dataset_path = manifest.benchmark_spec.dataset
+    if dataset_path is not None and Path(dataset_path).exists():
         current_dataset = BenchmarkDataset.model_validate(
-            load_dataset(dataset_path, manifest.benchmark_spec.scorer)
+            load_dataset(Path(dataset_path), manifest.benchmark_spec.scorer)
         )
         if dataset_fingerprint(current_dataset) != expected_fingerprint:
             raise ValueError("configured dataset fingerprint has changed")
@@ -719,7 +720,7 @@ def run_persisted_benchmark(
 ) -> tuple[BenchmarkResult, Path]:
     started_at = datetime.now(UTC)
     benchmark = load_benchmark(benchmark_path)
-    cases = load_dataset(Path(benchmark.dataset), benchmark.scorer)
+    cases = load_cases(benchmark)
     return run_resolved_benchmark(
         backend, benchmark, cases, ollama_version, output_root, started_at=started_at
     )

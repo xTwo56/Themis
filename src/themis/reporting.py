@@ -20,6 +20,7 @@ from themis.runner import (
     ModelMeasurement,
     ObservationCounts,
     TrialRecord,
+    describe_trials,
     trial_statistics,
 )
 from themis.scoring import ScorerIdentity
@@ -85,6 +86,9 @@ class ModelModeReport(StrictModel):
     failure_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     classification: ClassificationStatistics
     scoring: ScoringStatistics | None = None
+    prompt_token_count: DistributionStatistics | None = None
+    output_token_count: DistributionStatistics | None = None
+    below_budget_sequence_indices: list[int] | None = None
     client_duration_ns: DistributionStatistics | None
     ttft_ns: DistributionStatistics | None = None
     ollama_duration_ns: DistributionStatistics | None
@@ -164,6 +168,7 @@ def _group_report(
     offered_requests_per_second: float | None,
     resource_summary: ResourcePhaseSummary | None,
     scorer_config: ScorerConfig,
+    max_output_tokens: int,
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
     measurements = [
@@ -213,7 +218,23 @@ def _group_report(
         else None
     )
     counts, distributions = trial_statistics(measurements, records)
+    # A missing count says nothing about whether this output reached its budget.
+    below_budget = [
+        m.sequence_index
+        for m in measurements
+        if m.output_token_count is not None and m.output_token_count < max_output_tokens
+    ]
+    for name in ("prompt_token_count", "output_token_count"):
+        stats = describe_trials([getattr(m, name) for m in measurements])
+        valid = stats.sample_count if stats else 0
+        counts[name] = ObservationCounts(
+            valid_count=valid, missing_count=len(records) - valid
+        )
+        distributions[name] = stats
     return ModelModeReport(
+        below_budget_sequence_indices=below_budget
+        if distributions["output_token_count"]
+        else None,
         observation_counts=counts,
         prompt_tokens_per_second_distribution=distributions.pop(
             "prompt_tokens_per_second"
@@ -349,6 +370,7 @@ def build_model_groups(
                 )
             ),
             benchmark.scorer,
+            benchmark.generation.max_output_tokens,
         )
         for (
             model_name,

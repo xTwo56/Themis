@@ -210,6 +210,9 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_a.observation_counts["ttft_ns"].valid_count == 2
     assert BenchmarkReport.model_validate_json(report.model_dump_json()) == report
     assert model_a.output_tokens_per_second == 2.0
+    assert model_a.prompt_token_count.mean == 5
+    assert model_a.output_token_count.median == 5
+    assert model_a.observation_counts["output_token_count"].missing_count == 1
 
     model_b = report.groups[1]
     assert model_b.client_duration_ns is not None
@@ -221,6 +224,8 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_b.prompt_tokens_per_second is None
     assert model_b.output_tokens_per_second is None
     assert model_b.ttft_ns is None
+    assert model_b.output_token_count.mean == 0
+    assert model_b.below_budget_sequence_indices == [1]
     assert model_b.observation_counts["ttft_ns"].missing_count == 1
     assert model_b.observation_counts["output_tokens_per_second"].valid_count == 0
 
