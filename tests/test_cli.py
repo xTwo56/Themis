@@ -100,7 +100,7 @@ def test_run_command_persists_complete_run_and_prints_directory(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    benchmark_path = write_benchmark(tmp_path)
+    benchmark_path = write_benchmark(tmp_path).rename(tmp_path / "sweep.yaml")
     output_root = tmp_path / "output"
     client = StubClient()
     monkeypatch.setattr(cli, "create_ollama_client", lambda benchmark: client)
@@ -120,6 +120,44 @@ def test_run_command_persists_complete_run_and_prints_directory(
     )
     assert [group.model_name for group in report.groups] == ["model-a", "model-b"]
     assert client.requests[0]["method"] == "GET"
+
+
+def test_interrupted_benchmark_resumes_from_manifest_without_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_benchmark(tmp_path)
+    root = tmp_path / "output"
+
+    class InterruptingClient(StubClient):
+        def post(
+            self, url: str, *, json: dict[str, Any], timeout: float
+        ) -> StubResponse:
+            if json["model"] == "model-b" and "prompt" in json:
+                raise KeyboardInterrupt
+            return super().post(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: InterruptingClient())
+    assert cli.main(["run", str(path), "--output", str(root)]) == 130
+    assert "themis resume" in capsys.readouterr().err
+    (directory,) = root.iterdir()
+    assert load_run_manifest(directory / "manifest.json").status == "interrupted"
+
+    path.write_text("invalid: changed", encoding="utf-8")
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: StubClient())
+    assert cli.main(["resume", str(directory)]) == 0
+    assert Path(capsys.readouterr().out.strip()) == directory
+    assert load_run_manifest(directory / "manifest.json").status == "completed"
+    assert [
+        r.execution_segment_id for r in load_trial_records(directory / "trials.jsonl")
+    ] == [
+        "initial",
+        "resume-2",
+    ]
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("opened backend")
+    )
+    assert cli.main(["resume", str(directory)]) == 1
+    assert "not resumable" in capsys.readouterr().err
 
 
 def test_report_regenerates_and_displays_without_ollama(
@@ -233,7 +271,6 @@ def test_malformed_stored_results_return_nonzero(
     [
         ["--help"],
         ["run", "--help"],
-        ["sweep", "--help"],
         ["report", "--help"],
         ["compare", "--help"],
         ["resume", "--help"],
@@ -249,6 +286,80 @@ def test_missing_command_exits_with_argument_error() -> None:
     with pytest.raises(SystemExit) as exit_info:
         cli.main([])
     assert exit_info.value.code == 2
+
+
+def test_top_level_commands_and_removed_sweep(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert "{run,report,compare,resume}" in cli.build_parser().format_help()
+    with pytest.raises(SystemExit) as error:
+        cli.main(["sweep", "config.yaml"])
+    assert error.value.code == 2
+    assert "invalid choice: 'sweep'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ("", "YAML mapping"),
+        ("[models, parameters]", "YAML mapping"),
+        ("unrelated: true", "unrecognized configuration"),
+        ("models: [a, b]\nbenchmark: base.yaml\nparameters: []", "ambiguous"),
+        ("name: demo\nmax_candidates: 2", "ambiguous"),
+        ("benchmark: base.yaml", "parameters"),
+        ("parameters: []", "benchmark"),
+        ("benchmark: base.yaml\nparameters: []\nextra: 1", "extra"),
+        ("models: [a, b]\nunknown: true", "unknown"),
+    ],
+)
+def test_run_rejects_invalid_config_before_backend_or_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    document: str,
+    message: str,
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(document, encoding="utf-8")
+    root = tmp_path / "output"
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("opened backend")
+    )
+    assert cli.main(["run", str(config), "--output", str(root)]) == 1
+    error = capsys.readouterr().err
+    assert "themis run:" in error and message in error
+    assert not root.exists()
+
+
+def test_run_validates_dataset_before_contacting_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = write_benchmark(tmp_path)
+    (tmp_path / "cases.jsonl").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("opened backend")
+    )
+    assert cli.main(["run", str(config)]) == 1
+    assert "BenchmarkCase" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("both", [True, False])
+def test_resume_requires_exactly_one_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    both: bool,
+) -> None:
+    if both:
+        for name in ("manifest.json", "sweep.json"):
+            (tmp_path / name).write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("opened backend")
+    )
+    assert cli.main(["resume", str(tmp_path)]) == 1
+    error = capsys.readouterr().err
+    assert "manifest.json" in error and "sweep.json" in error
+    assert ("ambiguous" if both else "expected") in error
 
 
 def write_sweep(root: Path) -> Path:
@@ -280,7 +391,7 @@ def read_sweep(directory: Path) -> sweep.SweepManifest:
 def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = write_sweep(tmp_path)
+    path = write_sweep(tmp_path).rename(tmp_path / "ordinary-benchmark.yaml")
     plan = plan_sweep(load_sweep(path))
     root = tmp_path / "results"
     client = StubClient()
@@ -293,7 +404,7 @@ def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
         checkpoints.append(read_sweep(path.parent))
 
     monkeypatch.setattr(sweep, "atomic_write_text", checkpoint)
-    assert cli.main(["sweep", str(path), "--output", str(root)]) == 0
+    assert cli.main(["run", str(path), "--output", str(root)]) == 0
     output = capsys.readouterr()
     directory = Path(output.out.strip())
     assert directory.parent == root
@@ -359,7 +470,7 @@ def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
 
     client = InterruptingClient()
     monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
-    assert cli.main(["sweep", str(path), "--output", str(root)]) == 130
+    assert cli.main(["run", str(path), "--output", str(root)]) == 130
     (directory,) = root.iterdir()
     interrupted = read_sweep(directory)
     assert interrupted.status == "interrupted"
@@ -408,7 +519,7 @@ def test_sweep_resume_after_child_completion_does_not_rerun_child(
 
     with monkeypatch.context() as patch:
         patch.setattr(sweep, "export_benchmark_report", interrupt)
-        assert cli.main(["sweep", str(path), "--output", str(root)]) == 130
+        assert cli.main(["run", str(path), "--output", str(root)]) == 130
     (directory,) = root.iterdir()
     first = directory / read_sweep(directory).candidates[0].run_id
     assert (first / "result.json").exists()
@@ -427,7 +538,7 @@ def test_sweep_invalid_plan_rejected_before_backend_or_output(
     monkeypatch.setattr(
         cli, "create_ollama_client", lambda _: pytest.fail("backend opened")
     )
-    assert cli.main(["sweep", str(path), "--output", str(root)]) == 1
+    assert cli.main(["run", str(path), "--output", str(root)]) == 1
     assert "4 candidates" in capsys.readouterr().err
     assert not root.exists()
 
@@ -451,7 +562,7 @@ def test_sweep_failure_is_terminal_and_retains_failed_trial(
 
     client = FailingClient()
     monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
-    assert cli.main(["sweep", str(path), "--output", str(root)]) == 1
+    assert cli.main(["run", str(path), "--output", str(root)]) == 1
     (directory,) = root.iterdir()
     manifest = read_sweep(directory)
     assert manifest.status == "failed"
@@ -478,7 +589,7 @@ def test_resume_validates_even_pending_candidates_before_opening_backend(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "create_ollama_client", interrupt)
-    assert cli.main(["sweep", str(path), "--output", str(root)]) == 130
+    assert cli.main(["run", str(path), "--output", str(root)]) == 130
     (directory,) = root.iterdir()
     manifest = read_sweep(directory)
     manifest.candidates[-1].benchmark.generation.temperature = 0.9

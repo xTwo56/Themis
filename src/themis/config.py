@@ -342,11 +342,40 @@ class BenchmarkDataset(RootModel[list[BenchmarkCase]]):
         return self
 
 
-def load_benchmark(path: Path) -> BenchmarkSpec:
-    benchmark_path = path.resolve()
-    with benchmark_path.open(encoding="utf-8") as file:
-        document: Any = yaml.safe_load(file)
+def _read_yaml(path: Path) -> object:
+    with path.open(encoding="utf-8") as file:
+        return yaml.safe_load(file)
 
+
+def load_run_config(path: Path) -> BenchmarkSpec | LoadedSweep:
+    """Select one strict schema from the top-level fields, never the file name."""
+    path = path.resolve()
+    document = _read_yaml(path)
+    if not isinstance(document, dict):
+        raise TypeError("expected a benchmark or sweep YAML mapping")
+    benchmark_fields = BenchmarkSpec.model_fields.keys() & document.keys()
+    sweep_fields = SweepSpec.model_fields.keys() & document.keys()
+    if benchmark_fields and sweep_fields:
+        raise ValueError(
+            f"ambiguous configuration: benchmark fields {sorted(benchmark_fields)} "
+            f"cannot be mixed with sweep fields {sorted(sweep_fields)}"
+        )
+    if sweep_fields:
+        return _resolve_sweep(path, document)
+    if benchmark_fields:
+        return _resolve_benchmark(path, document)
+    raise ValueError(
+        "unrecognized configuration: expected benchmark fields such as 'models' "
+        "and 'dataset', or sweep fields 'benchmark' and 'parameters'"
+    )
+
+
+def load_benchmark(path: Path) -> BenchmarkSpec:
+    path = path.resolve()
+    return _resolve_benchmark(path, _read_yaml(path))
+
+
+def _resolve_benchmark(benchmark_path: Path, document: object) -> BenchmarkSpec:
     benchmark = BenchmarkSpec.model_validate(document)
     dataset_path = Path(benchmark.dataset)
     if not dataset_path.is_absolute():
@@ -357,9 +386,12 @@ def load_benchmark(path: Path) -> BenchmarkSpec:
 
 def load_sweep(path: Path) -> LoadedSweep:
     """Resolve the base relative to the sweep, then its dataset relative to the base."""
-    sweep_path = path.resolve()
-    with sweep_path.open(encoding="utf-8") as file:
-        sweep = SweepSpec.model_validate(yaml.safe_load(file))
+    path = path.resolve()
+    return _resolve_sweep(path, _read_yaml(path))
+
+
+def _resolve_sweep(sweep_path: Path, document: object) -> LoadedSweep:
+    sweep = SweepSpec.model_validate(document)
     benchmark_path = (sweep_path.parent / sweep.benchmark).resolve()
     return LoadedSweep(
         benchmark=str(benchmark_path),

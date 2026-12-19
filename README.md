@@ -23,7 +23,7 @@ Themis is a local LLM benchmarking tool for comparing Ollama models under reprod
 - Buffered and streaming inference with time-to-first-token measurement
 - Latency, model-load time, token throughput, and exact-match accuracy
 - Durable per-trial storage and reports for completed or interrupted runs
-- `themis run` and `themis report` commands
+- `themis run`, `themis report`, `themis compare`, and `themis resume`
 
 ## Prerequisites
 
@@ -58,6 +58,12 @@ uv run --frozen themis --help
 
 ## Usage
 
+Use `themis run <config.yaml>` for both benchmarks and parameter sweeps.
+Themis selects the schema from the top-level YAML fields, not the filename.
+Benchmark fields such as `models` and `dataset` cannot be mixed with sweep
+fields such as `benchmark` and `parameters`. Both formats are validated
+before execution. The optional `--output` directory defaults to `results`.
+
 Run the included benchmark:
 
 ```bash
@@ -91,7 +97,7 @@ parameters:
 ```
 
 ```bash
-uv run --frozen themis sweep sweep.yaml --output results
+uv run --frozen themis run sweep.yaml --output results
 ```
 
 Themis validates the whole plan first, then runs one candidate at a time
@@ -103,9 +109,21 @@ with the last parameter varying fastest. Other supported parameters are
 Progress goes to stderr. The sweep directory contains `sweep.json` with the
 dataset, resolved configurations, statuses and child run IDs. Each run ID
 names a separate benchmark directory inside the sweep directory.
-After Ctrl+C, use `uv run --frozen themis resume results/<sweep-id>` with
-the printed sweep directory. Completed candidates are skipped, interrupted
-runs continue from their missing trials, and pending candidates run in order.
+
+### Resuming interrupted work
+
+Use `themis resume <directory>` with the stored directory, not the original
+YAML. For a standalone benchmark, select the directory containing
+`manifest.json`. For a sweep, select the parent containing `sweep.json`.
+Directories containing both manifests or neither are rejected.
+
+```bash
+uv run --frozen themis resume results/<run-id>
+uv run --frozen themis resume results/<sweep-id>
+```
+
+Only missing trials run again. A sweep skips completed candidates, continues
+an interrupted candidate, then executes pending candidates in order.
 
 ## Benchmark configuration
 
@@ -237,4 +255,5 @@ uv run --frozen ruff format --check src tests trials
 
 ## Current scope
 
-Themis currently supports Ollama, sequential execution, and exact-match classification. It does not yet provide concurrent load testing, automatic retries, run resumption, additional scoring methods, or other inference backends.
+`themis report` and `themis compare` operate on individual benchmark runs.
+For sweep candidates, pass their child run directories, not the sweep parent.

@@ -8,7 +8,13 @@ from typing import Literal, Self
 from pydantic import Field, model_validator
 
 from themis.backend import InferenceBackend
-from themis.config import BenchmarkDataset, BenchmarkSpec, StrictModel, load_sweep
+from themis.config import (
+    BenchmarkDataset,
+    BenchmarkSpec,
+    LoadedSweep,
+    StrictModel,
+    load_sweep,
+)
 from themis.persistence import (
     ResumeLock,
     atomic_write_text,
@@ -148,12 +154,14 @@ def _execute(
 
 
 def run_sweep(
-    path: Path,
+    path: Path | LoadedSweep,
     output_root: Path,
     session: BackendSession,
     progress: Callable[[str], None],
 ) -> Path:
-    plan, dataset = prepare_sweep(load_sweep(path))
+    plan, dataset = prepare_sweep(
+        path if isinstance(path, LoadedSweep) else load_sweep(path)
+    )
     manifest = SweepManifest(
         schema_version="1.0",
         sweep_id=f"sweep-{generate_run_id()}",

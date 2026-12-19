@@ -12,13 +12,19 @@ from themis.comparison import (
     load_comparison_policy,
     render_comparison,
 )
-from themis.config import BenchmarkSpec, OpenAICompatibleBackendConfig, load_benchmark
+from themis.config import (
+    BenchmarkSpec,
+    LoadedSweep,
+    OpenAICompatibleBackendConfig,
+    load_dataset,
+    load_run_config,
+)
 from themis.ollama import OllamaBackend, create_ollama_client
 from themis.openai_compatible import OpenAICompatibleBackend, create_openai_client
 from themis.persistence import (
     load_run_manifest,
     resume_persisted_benchmark,
-    run_persisted_benchmark,
+    run_resolved_benchmark,
 )
 from themis.reporting import (
     export_benchmark_report,
@@ -37,14 +43,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="execute a benchmark and persist its results",
+        help="execute a benchmark or parameter sweep",
     )
-    run_parser.add_argument("benchmark", type=Path, help="benchmark YAML file")
+    run_parser.add_argument(
+        "config", type=Path, help="benchmark or parameter sweep YAML file"
+    )
     run_parser.add_argument(
         "--output",
         type=Path,
         default=Path("results"),
-        help="run directory root (default: results)",
+        help="run or sweep output root (default: results)",
     )
 
     report_parser = subparsers.add_parser(
@@ -67,22 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="optional comparison-policy YAML file",
     )
-    sweep_parser = subparsers.add_parser(
-        "sweep", help="execute a parameter sweep sequentially"
-    )
-    sweep_parser.add_argument("sweep", type=Path, help="sweep YAML file")
-    sweep_parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("results"),
-        help="sweep root (default: results)",
-    )
     resume_parser = subparsers.add_parser(
         "resume",
         help="resume an interrupted benchmark run or sweep",
     )
     resume_parser.add_argument(
-        "run_directory", type=Path, help="run or sweep directory"
+        "directory", type=Path, help="interrupted run or sweep directory"
     )
     return parser
 
@@ -101,13 +99,18 @@ def _backend_session(benchmark: BenchmarkSpec) -> Iterator[InferenceBackend]:
             yield OllamaBackend(benchmark, client)
 
 
-def _run(benchmark_path: Path, output_root: Path) -> Path:
-    benchmark = load_benchmark(benchmark_path)
-    with _backend_session(benchmark) as backend:
+def _run(config_path: Path, output_root: Path) -> Path:
+    config = load_run_config(config_path)
+    if isinstance(config, LoadedSweep):
+        return run_sweep(config, output_root, _backend_session, _progress)
+
+    cases = load_dataset(Path(config.dataset), config.scorer)
+    with _backend_session(config) as backend:
         identity = backend.health_check()
-        _, run_directory = run_persisted_benchmark(
+        _, run_directory = run_resolved_benchmark(
             backend,
-            benchmark_path,
+            config,
+            cases,
             identity.version or "unknown",
             output_root,
         )
@@ -128,9 +131,19 @@ def _progress(message: str) -> None:
 
 
 def _resume(run_directory: Path) -> Path:
-    if (run_directory / SWEEP_MANIFEST).is_file():
+    benchmark_manifest = run_directory / "manifest.json"
+    sweep_manifest = run_directory / SWEEP_MANIFEST
+    if sweep_manifest.is_file():
+        if benchmark_manifest.is_file():
+            raise ValueError(
+                "ambiguous directory: both manifest.json and sweep.json exist"
+            )
         return resume_sweep(run_directory, _backend_session, _progress)
-    manifest = load_run_manifest(run_directory / "manifest.json")
+    if not benchmark_manifest.is_file():
+        raise ValueError(f"expected manifest.json or sweep.json in {run_directory}")
+    manifest = load_run_manifest(benchmark_manifest)
+    if manifest.status != "interrupted":
+        raise ValueError(f"run status {manifest.status!r} is not resumable")
     with _backend_session(manifest.benchmark_spec) as backend:
         backend.health_check()
         resume_persisted_benchmark(backend, run_directory)
@@ -154,9 +167,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "run":
-            print(_run(args.benchmark, args.output))
-        elif args.command == "sweep":
-            print(run_sweep(args.sweep, args.output, _backend_session, _progress))
+            print(_run(args.config, args.output))
         elif args.command == "report":
             print(_report(args.run_directory))
         elif args.command == "compare":
@@ -169,14 +180,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if violated:
                 return 1
         else:
-            print(_resume(args.run_directory))
+            print(_resume(args.directory))
     except KeyboardInterrupt:
-        if args.command == "sweep" or (
-            args.command == "resume" and (args.run_directory / SWEEP_MANIFEST).is_file()
-        ):
-            _progress(
-                "Sweep interrupted. Continue with themis resume <sweep-directory>."
-            )
+        if args.command in ("run", "resume"):
+            _progress("Interrupted. Resume saved work with themis resume <directory>.")
             return 130
         raise
     except Exception as error:  # noqa: BLE001 - CLI boundary converts failures to exits.
