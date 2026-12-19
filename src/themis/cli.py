@@ -1,7 +1,7 @@
 import argparse
 import sys
-from collections.abc import Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +12,7 @@ from themis.comparison import (
     load_comparison_policy,
     render_comparison,
 )
-from themis.config import OpenAICompatibleBackendConfig, load_benchmark
+from themis.config import BenchmarkSpec, OpenAICompatibleBackendConfig, load_benchmark
 from themis.ollama import OllamaBackend, create_ollama_client
 from themis.openai_compatible import OpenAICompatibleBackend, create_openai_client
 from themis.persistence import (
@@ -25,6 +25,7 @@ from themis.reporting import (
     generate_stored_run_report,
     render_benchmark_report,
 )
+from themis.sweep import SWEEP_MANIFEST, resume_sweep, run_sweep
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -66,27 +67,43 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="optional comparison-policy YAML file",
     )
+    sweep_parser = subparsers.add_parser(
+        "sweep", help="execute a parameter sweep sequentially"
+    )
+    sweep_parser.add_argument("sweep", type=Path, help="sweep YAML file")
+    sweep_parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("results"),
+        help="sweep root (default: results)",
+    )
     resume_parser = subparsers.add_parser(
         "resume",
-        help="resume an interrupted stored benchmark run",
+        help="resume an interrupted benchmark run or sweep",
     )
-    resume_parser.add_argument("run_directory", type=Path, help="stored run directory")
+    resume_parser.add_argument(
+        "run_directory", type=Path, help="run or sweep directory"
+    )
     return parser
 
 
-def _run(benchmark_path: Path, output_root: Path) -> Path:
-    benchmark = load_benchmark(benchmark_path)
+@contextmanager
+def _backend_session(benchmark: BenchmarkSpec) -> Iterator[InferenceBackend]:
     client_context: AbstractContextManager[Any]
     if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
         client_context = create_openai_client(benchmark)
     else:
         client_context = create_ollama_client(benchmark)
     with client_context as client:
-        backend: InferenceBackend
         if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
-            backend = OpenAICompatibleBackend(benchmark, client)
+            yield OpenAICompatibleBackend(benchmark, client)
         else:
-            backend = OllamaBackend(benchmark, client)
+            yield OllamaBackend(benchmark, client)
+
+
+def _run(benchmark_path: Path, output_root: Path) -> Path:
+    benchmark = load_benchmark(benchmark_path)
+    with _backend_session(benchmark) as backend:
         identity = backend.health_check()
         _, run_directory = run_persisted_benchmark(
             backend,
@@ -106,20 +123,15 @@ def _report(run_directory: Path) -> str:
     return render_benchmark_report(report)
 
 
+def _progress(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
 def _resume(run_directory: Path) -> Path:
+    if (run_directory / SWEEP_MANIFEST).is_file():
+        return resume_sweep(run_directory, _backend_session, _progress)
     manifest = load_run_manifest(run_directory / "manifest.json")
-    benchmark = manifest.benchmark_spec
-    client_context: AbstractContextManager[Any]
-    if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
-        client_context = create_openai_client(benchmark)
-    else:
-        client_context = create_ollama_client(benchmark)
-    with client_context as client:
-        backend: InferenceBackend
-        if isinstance(benchmark.backend, OpenAICompatibleBackendConfig):
-            backend = OpenAICompatibleBackend(benchmark, client)
-        else:
-            backend = OllamaBackend(benchmark, client)
+    with _backend_session(manifest.benchmark_spec) as backend:
         backend.health_check()
         resume_persisted_benchmark(backend, run_directory)
     report = generate_stored_run_report(run_directory)
@@ -143,6 +155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "run":
             print(_run(args.benchmark, args.output))
+        elif args.command == "sweep":
+            print(run_sweep(args.sweep, args.output, _backend_session, _progress))
         elif args.command == "report":
             print(_report(args.run_directory))
         elif args.command == "compare":
@@ -156,6 +170,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 1
         else:
             print(_resume(args.run_directory))
+    except KeyboardInterrupt:
+        if args.command == "sweep" or (
+            args.command == "resume" and (args.run_directory / SWEEP_MANIFEST).is_file()
+        ):
+            _progress(
+                "Sweep interrupted. Continue with themis resume <sweep-directory>."
+            )
+            return 130
+        raise
     except Exception as error:  # noqa: BLE001 - CLI boundary converts failures to exits.
         print(f"themis {args.command}: {error}", file=sys.stderr)
         return 1

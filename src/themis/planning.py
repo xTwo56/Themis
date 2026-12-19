@@ -11,17 +11,12 @@ from pydantic import Field, ValidationError
 from themis.config import (
     BenchmarkDataset,
     BenchmarkSpec,
+    CandidateBenchmarkSpec,
     LoadedSweep,
     StrictModel,
     load_dataset,
 )
 from themis.persistence import dataset_fingerprint
-
-
-class CandidateBenchmarkSpec(BenchmarkSpec):
-    """A model axis selects one model; standalone benchmarks still require two."""
-
-    models: list[str] = Field(min_length=1)
 
 
 class ExperimentCandidate(StrictModel):
@@ -43,7 +38,7 @@ class ExperimentPlan(StrictModel):
         return sum(candidate.measured_trial_count for candidate in self.candidates)
 
 
-def _candidate_id(benchmark: BenchmarkSpec, fingerprint: str) -> str:
+def candidate_id(benchmark: BenchmarkSpec, fingerprint: str) -> str:
     # Identify the effective workload, independent of its path and product position.
     document = benchmark.model_dump(mode="json", exclude={"dataset"})
     document["dataset_fingerprint"] = fingerprint
@@ -71,6 +66,12 @@ def _derive_benchmark(
 
 def plan_sweep(sweep: LoadedSweep) -> ExperimentPlan:
     """Expand in declaration order, varying the last parameter fastest."""
+    plan, _ = prepare_sweep(sweep)
+    return plan
+
+
+def prepare_sweep(sweep: LoadedSweep) -> tuple[ExperimentPlan, BenchmarkDataset]:
+    """Keep the exact dataset used to validate and identify every candidate."""
     count = prod(len(parameter.values) for parameter in sweep.parameters)
     if count > sweep.max_candidates:
         raise ValueError(
@@ -79,7 +80,8 @@ def plan_sweep(sweep: LoadedSweep) -> ExperimentPlan:
 
     base = sweep.base_benchmark
     cases = load_dataset(Path(base.dataset), base.scorer)
-    fingerprint = dataset_fingerprint(BenchmarkDataset(cases))
+    dataset = BenchmarkDataset(cases)
+    fingerprint = dataset_fingerprint(dataset)
     names = [parameter.name for parameter in sweep.parameters]
     candidates = []
     for values in product(*(parameter.values for parameter in sweep.parameters)):
@@ -94,10 +96,10 @@ def plan_sweep(sweep: LoadedSweep) -> ExperimentPlan:
         )
         candidates.append(
             ExperimentCandidate(
-                candidate_id=_candidate_id(benchmark, fingerprint),
+                candidate_id=candidate_id(benchmark, fingerprint),
                 parameters=parameters,
                 benchmark=benchmark,
                 measured_trial_count=trials,
             )
         )
-    return ExperimentPlan(candidates=candidates)
+    return ExperimentPlan(candidates=candidates), dataset

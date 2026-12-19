@@ -20,6 +20,7 @@ from themis.backend import (
 from themis.config import (
     BenchmarkCase,
     BenchmarkSpec,
+    CandidateBenchmarkSpec,
     StrictModel,
     load_benchmark,
     load_dataset,
@@ -237,7 +238,7 @@ class BenchmarkResult(StrictModel):
     schema_version: Literal["1.0"]
     started_at: datetime
     ended_at: datetime
-    benchmark_spec: BenchmarkSpec
+    benchmark_spec: BenchmarkSpec | CandidateBenchmarkSpec
     cases: list[BenchmarkCase]
     measurements: list[ModelMeasurement]
     quality_summaries: list[ModelQualitySummary]

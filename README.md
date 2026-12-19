@@ -76,6 +76,37 @@ The CLI can also be invoked with:
 uv run --frozen python -m themis
 ```
 
+### Parameter sweeps
+
+Save this as `sweep.yaml` in the repository root:
+
+```yaml
+benchmark: bench/sentiment.yaml
+max_candidates: 1000
+parameters:
+  - name: model
+    values: ["qwen2.5:0.5b", "llama3.2:1b"]
+  - name: temperature
+    values: [0, 0.5]
+```
+
+```bash
+uv run --frozen themis sweep sweep.yaml --output results
+```
+
+Themis validates the whole plan first, then runs one candidate at a time
+with the last parameter varying fastest. Other supported parameters are
+`context_length`, `max_output_tokens`, `client_concurrency` and
+`request_rate_per_second`. The base benchmark must not specify
+`client_concurrency_levels`.
+
+Progress goes to stderr. The sweep directory contains `sweep.json` with the
+dataset, resolved configurations, statuses and child run IDs. Each run ID
+names a separate benchmark directory inside the sweep directory.
+After Ctrl+C, use `uv run --frozen themis resume results/<sweep-id>` with
+the printed sweep directory. Completed candidates are skipped, interrupted
+runs continue from their missing trials, and pending candidates run in order.
+
 ## Benchmark configuration
 
 ```yaml
@@ -192,7 +223,8 @@ results/<run-id>/
 - `result.json` contains the complete successful run and its summaries.
 - `report.json` is regenerated from the manifest and trial records without Ollama.
 
-Completed trials remain available if a later trial fails or the run is interrupted. Interrupted runs cannot currently be resumed.
+Completed trials remain available if a later trial fails or the run is interrupted.
+Only runs or sweeps marked `interrupted` can be resumed. A failed run is terminal.
 
 ## Development
 

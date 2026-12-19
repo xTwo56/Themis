@@ -5,9 +5,12 @@ import httpx
 import pytest
 import yaml
 
-from themis import cli
+from themis import cli, sweep
+from themis.config import load_sweep
 from themis.persistence import load_run_manifest, load_trial_records
+from themis.planning import plan_sweep
 from themis.reporting import BenchmarkReport
+from themis.runner import BenchmarkResult
 
 
 class StubResponse:
@@ -230,6 +233,7 @@ def test_malformed_stored_results_return_nonzero(
     [
         ["--help"],
         ["run", "--help"],
+        ["sweep", "--help"],
         ["report", "--help"],
         ["compare", "--help"],
         ["resume", "--help"],
@@ -245,3 +249,242 @@ def test_missing_command_exits_with_argument_error() -> None:
     with pytest.raises(SystemExit) as exit_info:
         cli.main([])
     assert exit_info.value.code == 2
+
+
+def write_sweep(root: Path) -> Path:
+    base = write_benchmark(root)
+    document = yaml.safe_load(base.read_text())
+    document["execution"] = {"mode": "warm", "warmup_runs": 1, "repetitions": 2}
+    base.write_text(yaml.safe_dump(document))
+    path = root / "sweep.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "benchmark": base.name,
+                "parameters": [
+                    {"name": "model", "values": ["second", "first"]},
+                    {"name": "temperature", "values": [0.5, 0]},
+                ],
+            }
+        )
+    )
+    return path
+
+
+def read_sweep(directory: Path) -> sweep.SweepManifest:
+    return sweep.SweepManifest.model_validate_json(
+        (directory / "sweep.json").read_bytes()
+    )
+
+
+def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_sweep(tmp_path)
+    plan = plan_sweep(load_sweep(path))
+    root = tmp_path / "results"
+    client = StubClient()
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
+    checkpoints = []
+    write = sweep.atomic_write_text
+
+    def checkpoint(path: Path, content: str) -> None:
+        write(path, content)
+        checkpoints.append(read_sweep(path.parent))
+
+    monkeypatch.setattr(sweep, "atomic_write_text", checkpoint)
+    assert cli.main(["sweep", str(path), "--output", str(root)]) == 0
+    output = capsys.readouterr()
+    directory = Path(output.out.strip())
+    assert directory.parent == root
+    assert "[1/4]" in output.err and "[4/4]" in output.err
+    assert [c.status for c in checkpoints[0].candidates] == ["pending"] * 4
+    assert all(
+        sum(c.status == "running" for c in m.candidates) <= 1 for m in checkpoints
+    )
+    manifest = read_sweep(directory)
+    assert manifest.status == "completed"
+    assert len({c.run_id for c in manifest.candidates}) == 4
+    requests = [
+        request["json"] for request in client.requests if request["method"] == "POST"
+    ]
+    for index, (candidate, planned) in enumerate(
+        zip(manifest.candidates, plan.candidates, strict=True)
+    ):
+        assert candidate.candidate_id == planned.candidate_id
+        assert candidate.benchmark == planned.benchmark
+        assert candidate.status == "completed"
+        calls = requests[index * 5 : (index + 1) * 5]
+        assert [call["keep_alive"] for call in calls] == [0, -1, -1, -1, 0]
+        assert all(call["model"] == planned.parameters["model"] for call in calls)
+        assert all(
+            call["options"]["temperature"] == planned.parameters["temperature"]
+            for call in calls[1:-1]
+        )
+        run = directory / candidate.run_id
+        child = load_run_manifest(run / "manifest.json")
+        assert child.run_id == candidate.run_id
+        assert child.status == "completed"
+        records = load_trial_records(run / "trials.jsonl")
+        assert [r.sequence_index for r in records] == [1, 2]
+        result = BenchmarkResult.model_validate_json((run / "result.json").read_bytes())
+        assert result.benchmark_spec == planned.benchmark
+        assert all(
+            m.is_correct and m.client_duration_ns > 0 for m in result.measurements
+        )
+        report = BenchmarkReport.model_validate_json((run / "report.json").read_bytes())
+        assert report.run_id == candidate.run_id
+        assert report.groups[0].total_trial_count == 2
+    assert cli.main(["resume", str(directory)]) == 1
+    assert "not resumable" in capsys.readouterr().err
+
+
+def test_sweep_interruption_resumes_partial_run_then_pending_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sweep(tmp_path)
+    root = tmp_path / "results"
+
+    class InterruptingClient(StubClient):
+        prompts = 0
+
+        def post(
+            self, url: str, *, json: dict[str, Any], timeout: float
+        ) -> StubResponse:
+            if "prompt" in json:
+                self.prompts += 1
+                if self.prompts in (6, 8):
+                    raise KeyboardInterrupt
+            return super().post(url, json=json, timeout=timeout)
+
+    client = InterruptingClient()
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
+    assert cli.main(["sweep", str(path), "--output", str(root)]) == 130
+    (directory,) = root.iterdir()
+    interrupted = read_sweep(directory)
+    assert interrupted.status == "interrupted"
+    assert [c.status for c in interrupted.candidates] == [
+        "completed",
+        "interrupted",
+        "pending",
+        "pending",
+    ]
+    runs = [directory / c.run_id for c in interrupted.candidates]
+    original = {p: p.read_bytes() for p in runs[0].iterdir()}
+    partial = runs[1] / "trials.jsonl"
+    assert len(load_trial_records(partial)) == 1
+    assert not runs[2].exists()
+    path.write_text("invalid: changed")
+    assert cli.main(["resume", str(directory)]) == 130
+    assert read_sweep(directory).status == "interrupted"
+    assert len(load_trial_records(partial)) == 1
+    client.requests.clear()
+    assert cli.main(["resume", str(directory)]) == 0
+    completed = read_sweep(directory)
+    assert completed.status == "completed"
+    assert [directory / c.run_id for c in completed.candidates] == runs
+    assert all(c.status == "completed" for c in completed.candidates)
+    assert {p: p.read_bytes() for p in runs[0].iterdir()} == original
+    assert [r.execution_segment_id for r in load_trial_records(partial)] == [
+        "initial",
+        "resume-3",
+    ]
+    assert sum(r["method"] == "GET" for r in client.requests) == 3
+    # Eight prompts before the last resume, three fresh warm-ups, five missing trials.
+    assert client.prompts == 16
+    assert all((run / "report.json").is_file() for run in runs)
+
+
+def test_sweep_resume_after_child_completion_does_not_rerun_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sweep(tmp_path)
+    root = tmp_path / "results"
+    client = StubClient()
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
+
+    def interrupt(*args: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sweep, "export_benchmark_report", interrupt)
+        assert cli.main(["sweep", str(path), "--output", str(root)]) == 130
+    (directory,) = root.iterdir()
+    first = directory / read_sweep(directory).candidates[0].run_id
+    assert (first / "result.json").exists()
+    assert not (first / "report.json").exists()
+    assert cli.main(["resume", str(directory)]) == 0
+    assert (first / "report.json").is_file()
+    assert sum(r["method"] == "GET" for r in client.requests) == 4
+
+
+def test_sweep_invalid_plan_rejected_before_backend_or_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_sweep(tmp_path)
+    root = tmp_path / "results"
+    path.write_text(path.read_text() + "max_candidates: 3\n")
+    monkeypatch.setattr(
+        cli, "create_ollama_client", lambda _: pytest.fail("backend opened")
+    )
+    assert cli.main(["sweep", str(path), "--output", str(root)]) == 1
+    assert "4 candidates" in capsys.readouterr().err
+    assert not root.exists()
+
+
+def test_sweep_failure_is_terminal_and_retains_failed_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_sweep(tmp_path)
+    root = tmp_path / "results"
+
+    class FailingClient(StubClient):
+        prompts = 0
+
+        def post(
+            self, url: str, *, json: dict[str, Any], timeout: float
+        ) -> StubResponse:
+            self.prompts += int("prompt" in json)
+            if self.prompts == 5 and "prompt" in json:
+                raise RuntimeError("generation failed")
+            return super().post(url, json=json, timeout=timeout)
+
+    client = FailingClient()
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
+    assert cli.main(["sweep", str(path), "--output", str(root)]) == 1
+    (directory,) = root.iterdir()
+    manifest = read_sweep(directory)
+    assert manifest.status == "failed"
+    assert [c.status for c in manifest.candidates] == [
+        "completed",
+        "failed",
+        "pending",
+        "pending",
+    ]
+    assert (directory / manifest.candidates[0].run_id / "result.json").exists()
+    failed = directory / manifest.candidates[1].run_id
+    assert load_trial_records(failed / "trials.jsonl")[0].status == "failed"
+    assert cli.main(["resume", str(directory)]) == 1
+    assert sum(r["method"] == "GET" for r in client.requests) == 2
+
+
+def test_resume_validates_even_pending_candidates_before_opening_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_sweep(tmp_path)
+    root = tmp_path / "results"
+
+    def interrupt(_: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "create_ollama_client", interrupt)
+    assert cli.main(["sweep", str(path), "--output", str(root)]) == 130
+    (directory,) = root.iterdir()
+    manifest = read_sweep(directory)
+    manifest.candidates[-1].benchmark.generation.temperature = 0.9
+    (directory / "sweep.json").write_text(manifest.model_dump_json())
+    monkeypatch.setattr(
+        cli, "create_ollama_client", lambda _: pytest.fail("backend opened")
+    )
+    assert cli.main(["resume", str(directory)]) == 1
+    assert "does not match candidate ID" in capsys.readouterr().err

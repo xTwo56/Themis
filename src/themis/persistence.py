@@ -16,6 +16,7 @@ from themis.config import (
     BenchmarkCase,
     BenchmarkDataset,
     BenchmarkSpec,
+    CandidateBenchmarkSpec,
     StrictModel,
     load_benchmark,
     load_dataset,
@@ -39,7 +40,7 @@ class RunManifest(StrictModel):
     status: Literal["running", "interrupted", "completed", "failed"]
     started_at: datetime
     finished_at: datetime | None = None
-    benchmark_spec: BenchmarkSpec
+    benchmark_spec: BenchmarkSpec | CandidateBenchmarkSpec
     dataset: BenchmarkDataset
     python_version: str = Field(min_length=1)
     operating_system: str = Field(min_length=1)
@@ -710,12 +711,30 @@ def run_persisted_benchmark(
     started_at = datetime.now(UTC)
     benchmark = load_benchmark(benchmark_path)
     cases = load_dataset(Path(benchmark.dataset), benchmark.scorer)
+    return run_resolved_benchmark(
+        backend, benchmark, cases, ollama_version, output_root, started_at=started_at
+    )
+
+
+def run_resolved_benchmark(
+    backend: InferenceBackend,
+    benchmark: BenchmarkSpec,
+    cases: list[BenchmarkCase],
+    ollama_version: str,
+    output_root: Path,
+    *,
+    started_at: datetime | None = None,
+    run_id: str | None = None,
+) -> tuple[BenchmarkResult, Path]:
+    """Execute an already validated workload through the normal durable run path."""
+    started_at = started_at or datetime.now(UTC)
     persistence = RunPersistence.create(
         output_root,
         benchmark,
         cases,
         ollama_version,
         started_at=started_at,
+        run_id=run_id,
     )
 
     result_written = False

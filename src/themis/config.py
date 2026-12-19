@@ -222,6 +222,12 @@ class BenchmarkSpec(StrictModel):
         return self
 
 
+class CandidateBenchmarkSpec(BenchmarkSpec):
+    """A model axis selects one model; standalone benchmarks still require two."""
+
+    models: list[str] = Field(min_length=1)
+
+
 class _SweepValues[T](StrictModel):
     values: list[T] = Field(min_length=1)
 
