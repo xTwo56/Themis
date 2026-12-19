@@ -14,6 +14,7 @@ from pydantic import (
     HttpUrl,
     PositiveInt,
     RootModel,
+    ValidationError,
     field_validator,
     model_serializer,
     model_validator,
@@ -264,6 +265,7 @@ class SweepSpec(StrictModel):
 
     benchmark: str = Field(pattern=r"\S")
     parameters: list[SweepParameter] = Field(min_length=1)
+    max_candidates: PositiveInt = 1_000
 
     @field_validator("parameters")
     @classmethod
@@ -291,7 +293,12 @@ class LoadedSweep(SweepSpec):
         for parameter in self.parameters:
             if parameter.name in ("client_concurrency", "request_rate_per_second"):
                 for value in parameter.values:
-                    ExecutionConfig.model_validate({**base, parameter.name: value})
+                    try:
+                        ExecutionConfig.model_validate({**base, parameter.name: value})
+                    except ValidationError as error:
+                        raise ValueError(
+                            f"incompatible sweep value {parameter.name}={value}: {error}"
+                        ) from error
         return self
 
 
@@ -351,6 +358,7 @@ def load_sweep(path: Path) -> LoadedSweep:
     return LoadedSweep(
         benchmark=str(benchmark_path),
         parameters=sweep.parameters,
+        max_candidates=sweep.max_candidates,
         base_benchmark=load_benchmark(benchmark_path),
     )
 

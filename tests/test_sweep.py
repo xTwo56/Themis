@@ -4,7 +4,8 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from themis.config import SweepSpec, load_benchmark, load_sweep
+from themis.config import BenchmarkSpec, SweepSpec, load_benchmark, load_sweep
+from themis.planning import ExperimentPlan, plan_sweep
 
 
 def write_sweep(
@@ -12,6 +13,7 @@ def write_sweep(
     parameters: list[dict[str, object]],
     *,
     absolute: bool = False,
+    max_candidates: int = 1_000,
     **execution: object,
 ) -> Path:
     base = root / "bench" / "base.yaml"
@@ -42,6 +44,7 @@ def write_sweep(
             {
                 "benchmark": str(base) if absolute else "../bench/base.yaml",
                 "parameters": parameters,
+                "max_candidates": max_candidates,
             }
         ),
         encoding="utf-8",
@@ -153,7 +156,7 @@ def test_cold_sweep_validates_every_execution_value(
     tmp_path: Path, parameter: dict
 ) -> None:
     path = write_sweep(tmp_path, [parameter], mode="cold", warmup_runs=0)
-    with pytest.raises(ValidationError, match="cold mode"):
+    with pytest.raises(ValidationError, match=rf"(?s){parameter['name']}=.*cold mode"):
         load_sweep(path)
 
 
@@ -182,3 +185,166 @@ def test_missing_or_invalid_benchmark_is_rejected(tmp_path: Path) -> None:
     (tmp_path / "base.yaml").write_text("models: [a, b]", encoding="utf-8")
     with pytest.raises(ValidationError):
         load_sweep(path)
+
+
+def write_cases(root: Path) -> Path:
+    dataset = root / "bench" / "data" / "cases.jsonl"
+    dataset.parent.mkdir(parents=True)
+    dataset.write_text(
+        '{"id":"b","input":"second","expected":"no"}\n'
+        '{"id":"a","input":"first","expected":"yes"}\n',
+        encoding="utf-8",
+    )
+    return dataset
+
+
+def test_plan_order_model_selection_and_trial_counts(tmp_path: Path) -> None:
+    parameters = [
+        {"name": "temperature", "values": [0.5, 0]},
+        {"name": "model", "values": ["z", "a"]},
+        {"name": "client_concurrency", "values": [3, 1]},
+        {"name": "request_rate_per_second", "values": [2.5]},
+        {"name": "context_length", "values": [4096]},
+        {"name": "max_output_tokens", "values": [12]},
+    ]
+    sweep = load_sweep(write_sweep(tmp_path, parameters, max_candidates=8))
+    write_cases(tmp_path)
+    plan = plan_sweep(sweep)
+
+    assert plan.candidate_count == 8
+    assert plan.total_measured_trials == 48
+    assert [list(c.parameters.values())[:3] for c in plan.candidates] == [
+        [0.5, "z", 3],
+        [0.5, "z", 1],
+        [0.5, "a", 3],
+        [0.5, "a", 1],
+        [0, "z", 3],
+        [0, "z", 1],
+        [0, "a", 3],
+        [0, "a", 1],
+    ]
+    for candidate in plan.candidates:
+        assert list(candidate.parameters) == [p["name"] for p in parameters]
+        assert candidate.measured_trial_count == 6
+        spec = candidate.benchmark
+        assert isinstance(spec, BenchmarkSpec)
+        assert spec.models == [candidate.parameters["model"]]
+        assert spec.generation.temperature == candidate.parameters["temperature"]
+        assert spec.generation.context_length == 4096
+        assert spec.generation.max_output_tokens == 12
+        assert (
+            spec.execution.client_concurrency
+            == candidate.parameters["client_concurrency"]
+        )
+        assert spec.execution.request_rate_per_second == 2.5
+    assert ExperimentPlan.model_validate_json(plan.model_dump_json()) == plan
+    with pytest.raises(ValidationError, match="at least 2"):
+        BenchmarkSpec.model_validate(plan.candidates[0].benchmark.model_dump())
+
+
+def test_plan_inherits_all_models_and_isolates_nested_settings(tmp_path: Path) -> None:
+    sweep = load_sweep(
+        write_sweep(
+            tmp_path,
+            [{"name": "temperature", "values": [0.75, 1]}],
+            client_concurrency=5,
+            request_rate_per_second=3,
+        )
+    )
+    write_cases(tmp_path)
+    plan = plan_sweep(sweep)
+    first, second = (c.benchmark for c in plan.candidates)
+    assert plan.total_measured_trials == 24
+    assert first.model_dump() == sweep.base_benchmark.model_dump()
+    first.models.reverse()
+    first.generation.context_length = 1
+    first.execution.repetitions = 10
+    first.resources.enabled = True
+    for other in (second, sweep.base_benchmark):
+        assert other.models == ["second", "first"]
+        assert other.generation.context_length == 8192
+        assert other.execution.repetitions == 3
+        assert not other.resources.enabled
+
+
+def test_candidate_ids_follow_effective_configuration_and_dataset(
+    tmp_path: Path,
+) -> None:
+    parameters = [
+        {"name": "context_length", "values": [2048, 1024]},
+        {"name": "temperature", "values": [0.25, 0.5]},
+    ]
+    sweep = load_sweep(write_sweep(tmp_path, parameters))
+    dataset = write_cases(tmp_path)
+    plan = plan_sweep(sweep)
+    assert plan == plan_sweep(sweep)
+    ids = {candidate.candidate_id: candidate.benchmark for candidate in plan.candidates}
+    assert len(ids) == 4
+    sweep.parameters.reverse()
+    sweep.parameters[0].values.reverse()
+    assert {c.candidate_id: c.benchmark for c in plan_sweep(sweep).candidates} == ids
+    dataset.write_text(
+        '{"id":"new","input":"new","expected":"yes"}\n', encoding="utf-8"
+    )
+    assert ids.keys().isdisjoint(c.candidate_id for c in plan_sweep(sweep).candidates)
+
+
+def test_planner_counts_only_validated_dataset_records(tmp_path: Path) -> None:
+    sweep = load_sweep(write_sweep(tmp_path, [{"name": "model", "values": ["m"]}]))
+    dataset = write_cases(tmp_path)
+    dataset.write_text(
+        '{"id":"bad","input":"question","expected":1}\n', encoding="utf-8"
+    )
+    with pytest.raises(
+        ValueError, match="classification requires a string expectation"
+    ):
+        plan_sweep(sweep)
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "4", 1.5])
+def test_candidate_limit_is_strict_and_positive(limit: object) -> None:
+    with pytest.raises(ValidationError, match="max_candidates"):
+        SweepSpec.model_validate(
+            {
+                "benchmark": "base.yaml",
+                "parameters": [{"name": "temperature", "values": [0]}],
+                "max_candidates": limit,
+            }
+        )
+
+
+def test_candidate_limit_precedes_dataset_loading_and_expansion(tmp_path: Path) -> None:
+    sweep = load_sweep(
+        write_sweep(
+            tmp_path,
+            [
+                {"name": "context_length", "values": [4096, 8192]},
+                {"name": "temperature", "values": [1, 0, 0.5]},
+            ],
+            max_candidates=5,
+        )
+    )
+    with pytest.raises(ValueError, match="6 candidates.*max_candidates=5"):
+        plan_sweep(sweep)
+
+
+def test_planner_revalidates_generated_config_with_candidate_context(
+    tmp_path: Path,
+) -> None:
+    sweep = load_sweep(
+        write_sweep(
+            tmp_path,
+            [
+                {"name": "client_concurrency", "values": [1]},
+            ],
+            mode="cold",
+            warmup_runs=0,
+        )
+    )
+    write_cases(tmp_path)
+    # Simulate an invalid combination introduced after loading.
+    sweep.parameters[0].values.append(2)
+    with pytest.raises(
+        ValueError, match=r"(?s)invalid candidate.*client_concurrency.*2.*cold mode"
+    ):
+        plan_sweep(sweep)
