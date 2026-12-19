@@ -157,7 +157,25 @@ Warm-ups, lifecycle requests, scoring, persistence, and aggregation are excluded
 | Output throughput | Generated tokens divided by generation time. |
 | Accuracy | Correct exact-match responses divided by evaluated responses. |
 
-Reports include trial counts, mean, median, minimum, maximum, p50, p95, token-weighted throughput, and classification accuracy.
+Each model and load phase has per-trial distributions for client and backend
+durations, TTFT, load time, prompt and output durations and token rates, and
+scheduling delay. `observation_counts` lists valid and missing counts by metric.
+Missing values are excluded; zero is valid. Failed trials lack inference
+measurements but can still contribute a recorded scheduling delay.
+
+For n valid values, the arithmetic mean is Σx/n, sample variance is
+Σ(x − mean)²/(n − 1), and sample standard deviation is its square root.
+The coefficient of variation is standard deviation divided by mean (a ratio,
+undefined for zero mean). Q1, p50, Q3 and p95 use the sorted value at
+one-based rank ceil(n × p) for p = 0.25, 0.50, 0.75 and 0.95. IQR = Q3 − Q1.
+Median averages the middle pair for even n, so it can differ from p50.
+Empty distributions are null. A singleton has zero IQR and undefined
+variance, standard deviation and coefficient of variation.
+
+Report fields ending in `_per_second_distribution` give each valid trial
+equal weight. The existing prompt and output token rates remain total tokens
+divided by total duration in seconds, using only trials with a token count
+and positive duration.
 
 ## Result files
 

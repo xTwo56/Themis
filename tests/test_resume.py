@@ -246,6 +246,7 @@ def test_resume_treats_persisted_failures_as_completed(tmp_path: Path) -> None:
     assert model_a.measured_run_count == 2
     assert model_a.failed_run_count == 1
     assert model_a.failure_rate == 0.5
+    assert model_a.observation_counts["client_duration_ns"].missing_count == 1
 
 
 def test_resume_rejects_completed_backend_mismatch_and_lock(tmp_path: Path) -> None:

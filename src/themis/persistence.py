@@ -588,16 +588,14 @@ def _resumed_performance_summaries(
     records: list[TrialRecord],
 ) -> list[ModelPerformanceSummary]:
     walls = _segmented_wall_durations(records)
-    summaries = aggregate_performance(
-        measurements,
-        walls,
-        _peak_in_flight_by_phase(records),
-    )
     record_groups: dict[tuple[str, int], list[TrialRecord]] = {}
     for record in records:
         record_groups.setdefault(
             (record.model_name, record.client_concurrency or 1), []
         ).append(record)
+    summaries = aggregate_performance(
+        measurements, walls, _peak_in_flight_by_phase(records), record_groups
+    )
     return [
         summary.model_copy(
             update={

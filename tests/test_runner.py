@@ -422,6 +422,38 @@ def test_aggregate_quality_handles_empty_input() -> None:
     assert aggregate_quality([]) == []
 
 
+def test_descriptive_statistics_use_sample_divisor_and_nearest_rank() -> None:
+    stats = runner.describe_trials([9, 2, None, 4, 4, 4, 5, 5, 7])
+    assert stats is not None
+    assert stats.sample_count == 8
+    assert stats.mean == 5
+    assert stats.sample_variance == pytest.approx(32 / 7)
+    assert stats.sample_standard_deviation == pytest.approx((32 / 7) ** 0.5)
+    assert stats.coefficient_of_variation == pytest.approx((32 / 7) ** 0.5 / 5)
+    assert (stats.q1, stats.q3, stats.interquartile_range) == (4, 5, 1)
+    assert (stats.median, stats.p50, stats.p95) == (4.5, 4, 9)
+
+
+def test_empty_singleton_and_zero_mean_statistics() -> None:
+    assert runner.describe_trials([]) is None
+    assert runner.describe_trials([None]) is None
+    single = runner.describe_trials([None, 7])
+    assert single is not None
+    assert (single.q1, single.q3, single.interquartile_range) == (7, 7, 0)
+    assert single.sample_variance is single.sample_standard_deviation is None
+    assert single.coefficient_of_variation is None
+    zeros = runner.describe_trials([0, 0])
+    assert zeros is not None
+    assert zeros.sample_variance == zeros.sample_standard_deviation == 0
+    assert zeros.coefficient_of_variation is None
+
+
+def test_legacy_statistics_deserialize_without_inventing_dispersion() -> None:
+    legacy = runner.MetricStatistics.model_validate_json('{"mean":2,"median":2}')
+    assert legacy.sample_variance is None
+    assert legacy.q1 is None
+
+
 def test_aggregate_performance_calculates_mean_and_median() -> None:
     measurements = [
         make_measurement(
@@ -474,6 +506,9 @@ def test_aggregate_performance_calculates_mean_and_median() -> None:
     assert summary.ttft_ns is not None
     assert summary.ttft_ns.mean == 10
     assert summary.ttft_ns.median == 10
+    assert summary.ttft_ns.sample_variance == 50
+    assert summary.observation_counts["ttft_ns"].missing_count == 1
+    assert summary.load_duration_ns.interquartile_range == 5
     assert summary.prompt_tokens_per_second is not None
     assert summary.prompt_tokens_per_second.mean == 4
     assert summary.prompt_tokens_per_second.median == 3

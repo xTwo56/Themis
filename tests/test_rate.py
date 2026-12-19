@@ -183,6 +183,7 @@ def test_fixed_rate_preserves_targets_and_records_capacity_delay() -> None:
     assert [summary.achieved_requests_per_second for summary in summaries] == [1, 1]
     assert summaries[0].scheduling_delay_ns is not None
     assert summaries[0].scheduling_delay_ns.mean == 500_000_000
+    assert summaries[0].scheduling_delay_ns.sample_standard_deviation == 500_000_000
     assert summaries[0].peak_in_flight_requests == 1
 
 

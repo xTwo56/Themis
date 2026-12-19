@@ -176,6 +176,12 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
         "maximum": 20.0,
         "p50": 10.0,
         "p95": 20.0,
+        "sample_variance": 50,
+        "sample_standard_deviation": pytest.approx(50**0.5),
+        "coefficient_of_variation": pytest.approx(50**0.5 / 15),
+        "q1": 10,
+        "q3": 20,
+        "interquartile_range": 10,
     }
     assert model_a.ttft_ns is not None
     assert model_a.ttft_ns.model_dump() == {
@@ -186,12 +192,23 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
         "maximum": 8.0,
         "p50": 4.0,
         "p95": 8.0,
+        "sample_variance": 8,
+        "sample_standard_deviation": pytest.approx(8**0.5),
+        "coefficient_of_variation": pytest.approx(8**0.5 / 6),
+        "q1": 4,
+        "q3": 8,
+        "interquartile_range": 4,
     }
     assert model_a.ollama_duration_ns is not None
     assert model_a.ollama_duration_ns.mean == 150
     assert model_a.load_duration_ns is not None
     assert model_a.load_duration_ns.mean == 1.5
     assert model_a.prompt_tokens_per_second == 2.5
+    assert model_a.prompt_tokens_per_second_distribution.mean == 2
+    assert model_a.output_tokens_per_second_distribution.sample_variance == 0
+    assert model_a.observation_counts["ttft_ns"].missing_count == 1
+    assert model_a.observation_counts["ttft_ns"].valid_count == 2
+    assert BenchmarkReport.model_validate_json(report.model_dump_json()) == report
     assert model_a.output_tokens_per_second == 2.0
 
     model_b = report.groups[1]
@@ -204,6 +221,8 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_b.prompt_tokens_per_second is None
     assert model_b.output_tokens_per_second is None
     assert model_b.ttft_ns is None
+    assert model_b.observation_counts["ttft_ns"].missing_count == 1
+    assert model_b.observation_counts["output_tokens_per_second"].valid_count == 0
 
 
 def test_report_calculates_numeric_pass_rate_and_parsed_error_statistics(

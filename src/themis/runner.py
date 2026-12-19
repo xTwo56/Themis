@@ -4,8 +4,9 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from math import sqrt
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean, median, variance
 from threading import Lock
 from typing import Any, Literal, Protocol
 
@@ -178,13 +179,38 @@ class ModelQualitySummary(StrictModel):
     timeout_count: int = Field(default=0, ge=0)
 
 
+class ObservationCounts(StrictModel):
+    valid_count: int = Field(ge=0)
+    missing_count: int = Field(ge=0)
+
+
 class MetricStatistics(StrictModel):
     mean: float
     median: float
+    sample_count: int | None = Field(default=None, ge=1)
+    minimum: float | None = None
+    maximum: float | None = None
+    p50: float | None = None
+    p95: float | None = None
+    sample_variance: float | None = Field(default=None, ge=0)
+    sample_standard_deviation: float | None = Field(default=None, ge=0)
+    coefficient_of_variation: float | None = Field(default=None, ge=0)
+    q1: float | None = None
+    q3: float | None = None
+    interquartile_range: float | None = Field(default=None, ge=0)
+
+
+class DistributionStatistics(MetricStatistics):
+    sample_count: int = Field(ge=1)
+    minimum: float
+    maximum: float
+    p50: float
+    p95: float
 
 
 # efficiency
 class ModelPerformanceSummary(StrictModel):
+    observation_counts: dict[str, ObservationCounts] = Field(default_factory=dict)
     model_name: str = Field(min_length=1)
     client_concurrency: int = Field(default=1, ge=1)
     measured_run_count: int = Field(ge=0)
@@ -192,6 +218,8 @@ class ModelPerformanceSummary(StrictModel):
     ttft_ns: MetricStatistics | None = None
     ollama_duration_ns: MetricStatistics | None
     load_duration_ns: MetricStatistics | None
+    prompt_duration_ns: MetricStatistics | None = None
+    output_duration_ns: MetricStatistics | None = None
     prompt_tokens_per_second: MetricStatistics | None
     output_tokens_per_second: MetricStatistics | None
     measured_wall_duration_ns: int | None = Field(default=None, gt=0)
@@ -871,23 +899,82 @@ def aggregate_quality(
     return summaries
 
 
-def _metric_statistics(values: list[int | float]) -> MetricStatistics:
-    return MetricStatistics(mean=mean(values), median=median(values))
-
-
-def _optional_metric_statistics(
-    values: list[int | float | None],
-) -> MetricStatistics | None:
-    valid_values = [value for value in values if value is not None]
-    if not valid_values:
+def describe_trials(values: list[int | float | None]) -> DistributionStatistics | None:
+    """Use nearest rank ceil(p*n) for all quantiles; median averages middle pairs."""
+    ordered = sorted(value for value in values if value is not None)
+    n = len(ordered)
+    if not n:
         return None
-    return _metric_statistics(valid_values)
+
+    def rank(percent: int) -> float:
+        return ordered[(percent * n - 1) // 100]
+
+    average = mean(ordered)
+    sample_variance = variance(ordered) if n > 1 else None
+    deviation = sqrt(sample_variance) if sample_variance is not None else None
+    q1, q3 = rank(25), rank(75)
+    return DistributionStatistics(
+        sample_count=n,
+        mean=average,
+        median=median(ordered),
+        minimum=ordered[0],
+        maximum=ordered[-1],
+        p50=rank(50),
+        p95=rank(95),
+        sample_variance=sample_variance,
+        sample_standard_deviation=deviation,
+        coefficient_of_variation=deviation / average
+        if deviation is not None and average
+        else None,
+        q1=q1,
+        q3=q3,
+        interquartile_range=q3 - q1,
+    )
+
+
+def trial_statistics(
+    measurements: list[ModelMeasurement], records: list[TrialRecord] | None = None
+) -> tuple[dict[str, ObservationCounts], dict[str, DistributionStatistics | None]]:
+    """Failed requests lack measurements but can still have a scheduling delay."""
+    trials = (
+        [record.measurement for record in records]
+        if records is not None
+        else measurements
+    )
+    observations = {
+        name: [getattr(item, name) if item is not None else None for item in trials]
+        for name in (
+            "client_duration_ns",
+            "ttft_ns",
+            "ollama_duration_ns",
+            "load_duration_ns",
+            "prompt_duration_ns",
+            "output_duration_ns",
+            "prompt_tokens_per_second",
+            "output_tokens_per_second",
+        )
+    }
+    observations["scheduling_delay_ns"] = [
+        item.scheduling_delay_ns
+        for item in (records if records is not None else measurements)
+    ]
+    counts = {}
+    distributions = {}
+    for name, values in observations.items():
+        stats = describe_trials(values)
+        valid = stats.sample_count if stats else 0
+        counts[name] = ObservationCounts(
+            valid_count=valid, missing_count=len(values) - valid
+        )
+        distributions[name] = stats
+    return counts, distributions
 
 
 def aggregate_performance(
     measurements: list[ModelMeasurement],
     model_wall_durations_ns: dict[tuple[str, int], int] | dict[str, int] | None = None,
     model_peak_in_flight: dict[tuple[str, int], int] | None = None,
+    records_by_phase: dict[tuple[str, int], list[TrialRecord]] | None = None,
 ) -> list[ModelPerformanceSummary]:
     if not measurements:
         return []
@@ -925,36 +1012,26 @@ def aggregate_performance(
             if measured_wall_duration_ns is not None
             else None
         )
+        counts, distributions = trial_statistics(
+            model_measurements,
+            records_by_phase[(model_name, client_concurrency)]
+            if records_by_phase is not None
+            else None,
+        )
         summaries.append(
             ModelPerformanceSummary(
                 model_name=model_name,
                 client_concurrency=client_concurrency,
                 measured_run_count=len(model_measurements),
-                client_duration_ns=_metric_statistics(
-                    [item.client_duration_ns for item in model_measurements]
-                ),
-                ttft_ns=_optional_metric_statistics(
-                    [item.ttft_ns for item in model_measurements]
-                ),
-                ollama_duration_ns=_optional_metric_statistics(
-                    [item.ollama_duration_ns for item in model_measurements]
-                ),
-                load_duration_ns=_optional_metric_statistics(
-                    [item.load_duration_ns for item in model_measurements]
-                ),
-                prompt_tokens_per_second=_optional_metric_statistics(
-                    [item.prompt_tokens_per_second for item in model_measurements]
-                ),
-                output_tokens_per_second=_optional_metric_statistics(
-                    [item.output_tokens_per_second for item in model_measurements]
-                ),
+                observation_counts=counts,
+                **{
+                    name: stats.model_dump() if stats else None
+                    for name, stats in distributions.items()
+                },
                 measured_wall_duration_ns=measured_wall_duration_ns,
                 completed_trials_per_second=achieved_requests_per_second,
                 offered_requests_per_second=offered_requests_per_second,
                 achieved_requests_per_second=achieved_requests_per_second,
-                scheduling_delay_ns=_optional_metric_statistics(
-                    [item.scheduling_delay_ns for item in model_measurements]
-                ),
                 peak_in_flight_requests=(
                     model_peak_in_flight.get((model_name, client_concurrency))
                     if model_peak_in_flight is not None

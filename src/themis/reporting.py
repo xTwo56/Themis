@@ -1,4 +1,3 @@
-import math
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,18 +15,14 @@ from themis.persistence import (
     load_trial_records,
 )
 from themis.resources import ResourcePhaseSummary, ResourceSample, aggregate_resources
-from themis.runner import ModelMeasurement, TrialRecord
+from themis.runner import (
+    DistributionStatistics,
+    ModelMeasurement,
+    ObservationCounts,
+    TrialRecord,
+    trial_statistics,
+)
 from themis.scoring import ScorerIdentity
-
-
-class DistributionStatistics(StrictModel):
-    sample_count: int = Field(ge=1)
-    mean: float
-    median: float
-    minimum: float
-    maximum: float
-    p50: float
-    p95: float
 
 
 class ClassificationStatistics(StrictModel):
@@ -78,6 +73,9 @@ class ScoringStatistics(StrictModel):
 
 
 class ModelModeReport(StrictModel):
+    observation_counts: dict[str, ObservationCounts] = Field(default_factory=dict)
+    prompt_tokens_per_second_distribution: DistributionStatistics | None = None
+    output_tokens_per_second_distribution: DistributionStatistics | None = None
     model_name: str = Field(min_length=1)
     execution_mode: Literal["cold", "warm"]
     client_concurrency: int = Field(default=1, ge=1)
@@ -135,26 +133,6 @@ class BenchmarkReport(StrictModel):
         if value.tzinfo is None or value.utcoffset() != timedelta(0):
             raise ValueError("report timestamp must be timezone-aware UTC")
         return value
-
-
-def _nearest_rank(values: list[int], percentile: float) -> float:
-    ordered = sorted(values)
-    rank = max(1, math.ceil(percentile * len(ordered)))
-    return float(ordered[rank - 1])
-
-
-def _distribution(values: list[int]) -> DistributionStatistics | None:
-    if not values:
-        return None
-    return DistributionStatistics(
-        sample_count=len(values),
-        mean=mean(values),
-        median=median(values),
-        minimum=min(values),
-        maximum=max(values),
-        p50=_nearest_rank(values, 0.50),
-        p95=_nearest_rank(values, 0.95),
-    )
 
 
 def _weighted_throughput(
@@ -234,7 +212,16 @@ def _group_report(
         if measured_wall_ns is not None
         else None
     )
+    counts, distributions = trial_statistics(measurements, records)
     return ModelModeReport(
+        observation_counts=counts,
+        prompt_tokens_per_second_distribution=distributions.pop(
+            "prompt_tokens_per_second"
+        ),
+        output_tokens_per_second_distribution=distributions.pop(
+            "output_tokens_per_second"
+        ),
+        **distributions,
         model_name=model_name,
         execution_mode=execution_mode,
         client_concurrency=client_concurrency,
@@ -279,44 +266,6 @@ def _group_report(
             if measurements
             else None
         ),
-        client_duration_ns=_distribution(
-            [measurement.client_duration_ns for measurement in measurements]
-        ),
-        ttft_ns=_distribution(
-            [
-                measurement.ttft_ns
-                for measurement in measurements
-                if measurement.ttft_ns is not None
-            ]
-        ),
-        ollama_duration_ns=_distribution(
-            [
-                measurement.ollama_duration_ns
-                for measurement in measurements
-                if measurement.ollama_duration_ns is not None
-            ]
-        ),
-        load_duration_ns=_distribution(
-            [
-                measurement.load_duration_ns
-                for measurement in measurements
-                if measurement.load_duration_ns is not None
-            ]
-        ),
-        prompt_duration_ns=_distribution(
-            [
-                measurement.prompt_duration_ns
-                for measurement in measurements
-                if measurement.prompt_duration_ns is not None
-            ]
-        ),
-        output_duration_ns=_distribution(
-            [
-                measurement.output_duration_ns
-                for measurement in measurements
-                if measurement.output_duration_ns is not None
-            ]
-        ),
         prompt_tokens_per_second=_weighted_throughput(
             measurements,
             "prompt_token_count",
@@ -331,13 +280,6 @@ def _group_report(
         completed_trials_per_second=achieved_requests_per_second,
         offered_requests_per_second=offered_requests_per_second,
         achieved_requests_per_second=achieved_requests_per_second,
-        scheduling_delay_ns=_distribution(
-            [
-                record.scheduling_delay_ns
-                for record in records
-                if record.scheduling_delay_ns is not None
-            ]
-        ),
         peak_in_flight_requests=(
             _peak_in_flight(records)
             if offered_requests_per_second is not None and records
@@ -619,4 +561,22 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
             ]
         )
         lines.extend(gpu_lines)
+        for name, counts in group.observation_counts.items():
+            field = f"{name}_distribution" if name.endswith("_per_second") else name
+            stats = getattr(group, field)
+            line = (
+                f"  {name}: {counts.valid_count} valid, {counts.missing_count} missing"
+            )
+            if stats is not None:
+                for label, value in (
+                    ("mean", stats.mean),
+                    ("variance", stats.sample_variance),
+                    ("SD", stats.sample_standard_deviation),
+                    ("CV", stats.coefficient_of_variation),
+                    ("Q1", stats.q1),
+                    ("Q3", stats.q3),
+                    ("IQR", stats.interquartile_range),
+                ):
+                    line += f"; {label} " + ("n/a" if value is None else f"{value:g}")
+            lines.append(line)
     return "\n".join(lines)
