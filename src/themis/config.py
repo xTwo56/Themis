@@ -2,7 +2,7 @@ import json
 import math
 from pathlib import Path
 from string import Formatter
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
 import regex
 import yaml
@@ -10,7 +10,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    FiniteFloat,
     HttpUrl,
+    PositiveInt,
     RootModel,
     field_validator,
     model_serializer,
@@ -219,6 +221,80 @@ class BenchmarkSpec(StrictModel):
         return self
 
 
+class _SweepValues[T](StrictModel):
+    values: list[T] = Field(min_length=1)
+
+    @field_validator("values")
+    @classmethod
+    def values_are_unique(cls, values: list[T]) -> list[T]:
+        if len(values) != len(set(values)):
+            raise ValueError("sweep values must be unique")
+        return values
+
+
+class ModelSweep(_SweepValues[str]):
+    name: Literal["model"]
+
+    @field_validator("values")
+    @classmethod
+    def model_names_are_valid(cls, values: list[str]) -> list[str]:
+        return BenchmarkSpec.model_names_are_valid(values)
+
+
+class IntegerSweep(_SweepValues[PositiveInt]):
+    name: Literal["context_length", "max_output_tokens", "client_concurrency"]
+
+
+class TemperatureSweep(_SweepValues[Annotated[FiniteFloat, Field(ge=0)]]):
+    name: Literal["temperature"]
+
+
+class RequestRateSweep(_SweepValues[Annotated[FiniteFloat, Field(gt=0)]]):
+    name: Literal["request_rate_per_second"]
+
+
+SweepParameter = Annotated[
+    ModelSweep | IntegerSweep | TemperatureSweep | RequestRateSweep,
+    Field(discriminator="name"),
+]
+
+
+class SweepSpec(StrictModel):
+    """Ordered overrides for a benchmark YAML, not an execution plan."""
+
+    benchmark: str = Field(pattern=r"\S")
+    parameters: list[SweepParameter] = Field(min_length=1)
+
+    @field_validator("parameters")
+    @classmethod
+    def parameter_names_are_unique(
+        cls, parameters: list[SweepParameter]
+    ) -> list[SweepParameter]:
+        names = [parameter.name for parameter in parameters]
+        if len(names) != len(set(names)):
+            raise ValueError("sweep parameter names must be unique")
+        return parameters
+
+
+class LoadedSweep(SweepSpec):
+    """The referenced benchmark supplies every setting not explicitly swept."""
+
+    base_benchmark: BenchmarkSpec = Field(exclude=True)
+
+    @model_validator(mode="after")
+    def execution_is_compatible(self) -> Self:
+        execution = self.base_benchmark.execution
+        if execution.client_concurrency_levels is not None:
+            raise ValueError("a sweep cannot nest client_concurrency_levels")
+        # Each value replaces one scalar, never an execution-level sweep.
+        base = execution.model_dump()
+        for parameter in self.parameters:
+            if parameter.name in ("client_concurrency", "request_rate_per_second"):
+                for value in parameter.values:
+                    ExecutionConfig.model_validate({**base, parameter.name: value})
+        return self
+
+
 class BenchmarkCase(StrictModel):
     id: str = Field(min_length=1)
     input: str = Field(min_length=1)
@@ -264,6 +340,19 @@ def load_benchmark(path: Path) -> BenchmarkSpec:
         dataset_path = benchmark_path.parent / dataset_path
 
     return benchmark.model_copy(update={"dataset": str(dataset_path.resolve())})
+
+
+def load_sweep(path: Path) -> LoadedSweep:
+    """Resolve the base relative to the sweep, then its dataset relative to the base."""
+    sweep_path = path.resolve()
+    with sweep_path.open(encoding="utf-8") as file:
+        sweep = SweepSpec.model_validate(yaml.safe_load(file))
+    benchmark_path = (sweep_path.parent / sweep.benchmark).resolve()
+    return LoadedSweep(
+        benchmark=str(benchmark_path),
+        parameters=sweep.parameters,
+        base_benchmark=load_benchmark(benchmark_path),
+    )
 
 
 def load_dataset(
