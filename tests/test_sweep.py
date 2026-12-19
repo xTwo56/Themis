@@ -6,6 +6,7 @@ import yaml
 from pydantic import ValidationError
 
 from themis import workload
+from themis.arrivals import plan_arrivals
 from themis.config import BenchmarkSpec, SweepSpec, load_benchmark, load_sweep
 from themis.persistence import RunPersistence
 from themis.planning import ExperimentPlan, plan_sweep, prepare_sweep
@@ -412,6 +413,25 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
     assert groups[0].resource_summary.system_cpu_percent.mean == 55
     assert groups[0].resource_summary.gpu_devices[0].vram_used_bytes.peak == 100
     assert all(g.resource_summary is None for g in groups[1:])
+
+
+def test_poisson_rate_sweep_inherits_seed_and_scales_intervals(tmp_path: Path) -> None:
+    path = write_sweep(
+        tmp_path,
+        [{"name": "request_rate_per_second", "values": [2, 4]}],
+        request_rate_per_second=1,
+        arrival_distribution="poisson",
+        arrival_seed=123,
+    )
+    write_cases(tmp_path)
+    plan = plan_sweep(load_sweep(path))
+    slow, fast = [c.benchmark.execution for c in plan.candidates]
+    assert slow.arrival_distribution == fast.arrival_distribution == "poisson"
+    assert slow.arrival_seed == fast.arrival_seed == 123
+    assert plan_arrivals(slow, 6) == pytest.approx(
+        [2 * x for x in plan_arrivals(fast, 6)], abs=1
+    )
+    assert ExperimentPlan.model_validate_json(plan.model_dump_json()) == plan
 
 
 def test_plan_order_model_selection_and_trial_counts(tmp_path: Path) -> None:

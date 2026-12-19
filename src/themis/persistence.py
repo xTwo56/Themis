@@ -2,6 +2,7 @@ import os
 import platform
 import secrets
 import tempfile
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -11,6 +12,7 @@ from typing import Literal, Self
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
+from themis.arrivals import plan_arrivals, validate_schedule
 from themis.backend import InferenceBackend
 from themis.config import (
     BenchmarkCase,
@@ -50,6 +52,9 @@ class RunManifest(StrictModel):
     terminal_error: ErrorInformation | None = None
     dataset_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     execution_segments: list["ExecutionSegment"] = Field(default_factory=list)
+    arrival_offsets_ns: list[int] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -62,6 +67,12 @@ class RunManifest(StrictModel):
 
     @model_validator(mode="after")
     def state_is_consistent(self) -> "RunManifest":
+        execution = self.benchmark_spec.execution
+        validate_schedule(
+            execution,
+            len(self.dataset.root) * execution.repetitions,
+            self.arrival_offsets_ns,
+        )
         if self.finished_at is not None and self.finished_at < self.started_at:
             raise ValueError("manifest finish timestamp cannot precede start timestamp")
         if self.status == "running":
@@ -191,6 +202,9 @@ class RunPersistence:
         run_id: str | None = None,
     ) -> "RunPersistence":
         start = started_at or datetime.now(UTC)
+        offsets = plan_arrivals(
+            benchmark.execution, len(cases) * benchmark.execution.repetitions
+        )
         identifier = run_id or generate_run_id(start)
         run_directory = output_root / identifier
         run_directory.mkdir(parents=True, exist_ok=False)
@@ -220,6 +234,7 @@ class RunPersistence:
             started_at=start,
             benchmark_spec=benchmark,
             dataset=dataset,
+            arrival_offsets_ns=offsets,
             python_version=platform.python_version(),
             operating_system=platform.system(),
             platform_information=platform.platform(),
@@ -485,6 +500,8 @@ def validate_stored_trials(
     """Check trial identities using only the persisted plan."""
     plan = reconstruct_trial_plan(manifest)
     completed: set[int] = set()
+    offsets = manifest.arrival_offsets_ns
+    origins: dict[tuple[str, str], int] = {}
     known_segments = {segment.id for segment in manifest.execution_segments} or {
         "initial"
     }
@@ -521,6 +538,20 @@ def validate_stored_trials(
             )
         if record.execution_segment_id not in known_segments:
             raise ValueError("trial references an unknown execution segment")
+        if offsets is not None and record.scheduled_offset_ns is not None:
+            # A segment translates the phase schedule by a single constant even
+            # when records were flushed in a different order from submission.
+            original = offsets[(record.sequence_index - 1) % len(offsets)]
+            shift = original - record.scheduled_offset_ns
+            key = (record.model_name, record.execution_segment_id)
+            if (
+                shift < 0
+                or (record.execution_segment_id == "initial" and shift != 0)
+                or origins.setdefault(key, shift) != shift
+            ):
+                raise ValueError(
+                    "trial offset conflicts with the stored arrival schedule"
+                )
         if (
             record.measurement is not None
             and record.measurement.scorer_identity.name != expected_scorer
@@ -643,6 +674,9 @@ def _resumed_performance_summaries(
 def resume_persisted_benchmark(
     backend: InferenceBackend,
     run_directory: Path,
+    *,
+    monotonic_ns: Callable[[], int] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> BenchmarkResult:
     with ResumeLock(run_directory):
         persistence = RunPersistence.open(run_directory)
@@ -674,6 +708,9 @@ def resume_persisted_benchmark(
                 ),
                 included_sequence_indices=missing,
                 execution_segment_id=segment_id,
+                arrival_offsets_ns=manifest.arrival_offsets_ns,
+                monotonic_ns=monotonic_ns,
+                sleep=sleep,
             )
             all_records = load_trial_records(persistence.trials_path)
             all_resources = load_resource_samples(persistence.resources_path)
@@ -735,6 +772,8 @@ def run_resolved_benchmark(
     *,
     started_at: datetime | None = None,
     run_id: str | None = None,
+    monotonic_ns: Callable[[], int] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> tuple[BenchmarkResult, Path]:
     """Execute an already validated workload through the normal durable run path."""
     started_at = started_at or datetime.now(UTC)
@@ -764,6 +803,9 @@ def run_resolved_benchmark(
             ),
             resource_samples=resource_samples,
             execution_segment_id="initial",
+            arrival_offsets_ns=persistence.manifest.arrival_offsets_ns,
+            monotonic_ns=monotonic_ns,
+            sleep=sleep,
         )
         result = BenchmarkResult(
             schema_version="1.0",

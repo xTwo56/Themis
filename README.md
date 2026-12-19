@@ -241,7 +241,8 @@ Each case requires a unique, non-empty `id`, `input`, and `expected` value. Clas
 
 ## Execution modes
 
-Themis executes models, cases, and repetitions sequentially in their declared order.
+Themis processes models sequentially. It schedules cases and repetitions in
+declared order; concurrent requests may finish out of order.
 
 - **Cold:** unloads the model between measured requests so model loading is included in every run. Cold mode requires zero warm-ups.
 - **Warm:** unloads the model once, performs unmeasured warm-ups, keeps it resident during measured requests, and unloads it afterward.
@@ -249,6 +250,41 @@ Themis executes models, cases, and repetitions sequentially in their declared or
 - **Streaming:** consumes NDJSON chunks and measures TTFT at the first non-empty output chunk.
 
 Warm-ups, lifecycle requests, scoring, persistence, and aggregation are excluded from measured client latency.
+
+### Request arrivals
+
+Without `request_rate_per_second`, requests run closed-loop as capacity
+becomes available. To schedule a finite warm workload at a mean rate:
+
+```yaml
+execution:
+  mode: warm
+  warmup_runs: 1
+  repetitions: 10
+  client_concurrency: 4
+  request_rate_per_second: 5
+  arrival_distribution: gamma
+  arrival_seed: 42
+  gamma_shape: 2.0
+```
+
+For rate λ, `deterministic` (default) spaces requests 1/λ seconds apart.
+`poisson` uses exponential gaps of mean 1/λ. `gamma` requires a positive,
+finite shape k and uses scale 1/(λk). Omit `gamma_shape` for other modes.
+Random schedules use a local integer seed (default 0). Rate scheduling
+cannot be combined with cold mode or `client_concurrency_levels`.
+
+The first request starts immediately. Themis stores the finite schedule in
+`manifest.json` as `arrival_offsets_ns` and replays it for each model.
+At the concurrency limit, requests wait without shifting later deadlines.
+Scheduling delay measures lateness at submission. Resume rebases the first
+missing arrival to zero and preserves the gaps between remaining deadlines.
+
+Reports distinguish the configured mean (offered RPS), realized scheduled
+RPS, and completed requests per measured second (achieved RPS). Scheduled
+RPS divides the total number of recorded within-segment intervals by the
+sum of their scheduled spans, excluding interruption downtime. It is
+undefined when those spans total zero.
 
 ## Metrics
 

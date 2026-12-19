@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from themis.config import BenchmarkSpec, ScorerConfig, StrictModel
+from themis.arrivals import realized_scheduled_rate
+from themis.config import ArrivalDistribution, BenchmarkSpec, ScorerConfig, StrictModel
 from themis.persistence import (
     RunManifest,
     atomic_write_text,
@@ -100,6 +101,8 @@ class ModelModeReport(StrictModel):
     measured_wall_duration_ns: int | None = Field(default=None, gt=0)
     completed_trials_per_second: float | None = Field(default=None, ge=0.0)
     offered_requests_per_second: float | None = Field(default=None, gt=0.0)
+    arrival_distribution: ArrivalDistribution | None = None
+    realized_scheduled_requests_per_second: float | None = Field(default=None, gt=0.0)
     achieved_requests_per_second: float | None = Field(default=None, ge=0.0)
     scheduling_delay_ns: DistributionStatistics | None = None
     peak_in_flight_requests: int | None = Field(default=None, ge=1)
@@ -166,6 +169,7 @@ def _group_report(
     client_concurrency: int,
     records: list[TrialRecord],
     offered_requests_per_second: float | None,
+    arrival_distribution: ArrivalDistribution,
     resource_summary: ResourcePhaseSummary | None,
     scorer_config: ScorerConfig,
     max_output_tokens: int,
@@ -300,6 +304,13 @@ def _group_report(
         measured_wall_duration_ns=measured_wall_ns,
         completed_trials_per_second=achieved_requests_per_second,
         offered_requests_per_second=offered_requests_per_second,
+        arrival_distribution=arrival_distribution
+        if offered_requests_per_second is not None
+        else None,
+        realized_scheduled_requests_per_second=realized_scheduled_rate(
+            (record.execution_segment_id, record.scheduled_offset_ns)
+            for record in records
+        ),
         achieved_requests_per_second=achieved_requests_per_second,
         peak_in_flight_requests=(
             _peak_in_flight(records)
@@ -362,6 +373,7 @@ def build_model_groups(
             client_concurrency,
             group_records,
             benchmark.execution.request_rate_per_second,
+            benchmark.execution.arrival_distribution,
             resource_summaries.get(
                 (
                     model_name,
@@ -462,6 +474,12 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
         scheduling_delay = group.scheduling_delay_ns
         resources = group.resource_summary
         scoring = group.scoring
+        schedule = (
+            f"{group.arrival_distribution} scheduled "
+            f"{_format_trial_rate(group.realized_scheduled_requests_per_second)}, "
+            if group.arrival_distribution
+            else ""
+        )
         gpu_lines = []
         if resources is not None:
             gpu_lines = [
@@ -549,7 +567,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                 (
                     "  request rate: offered "
                     f"{_format_trial_rate(group.offered_requests_per_second)}, "
-                    "achieved "
+                    f"{schedule}achieved "
                     f"{_format_trial_rate(group.achieved_requests_per_second)}, "
                     f"peak in-flight {group.peak_in_flight_requests or 'n/a'}"
                 ),

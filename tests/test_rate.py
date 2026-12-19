@@ -1,12 +1,30 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from random import Random
 from threading import Event, Lock
 from typing import Any
 
-from themis.config import BenchmarkCase, BenchmarkSpec
+import pytest
+from pydantic import ValidationError
+
+from themis import persistence, runner
+from themis.arrivals import plan_arrivals, realized_scheduled_rate
+from themis.config import BenchmarkCase, BenchmarkSpec, ExecutionConfig
 from themis.ollama import OllamaBackend
-from themis.persistence import RunManifest, RunPersistence, load_trial_records
-from themis.reporting import BenchmarkReport, build_benchmark_report
+from themis.persistence import (
+    RunManifest,
+    RunPersistence,
+    load_run_manifest,
+    load_trial_records,
+    resume_persisted_benchmark,
+    run_resolved_benchmark,
+)
+from themis.reporting import (
+    BenchmarkReport,
+    build_benchmark_report,
+    generate_stored_run_report,
+    render_benchmark_report,
+)
 from themis.runner import (
     BenchmarkResult,
     TrialRecord,
@@ -113,7 +131,9 @@ class BoundedClient:
         return StubResponse()
 
 
-def make_benchmark(*, rate: float = 2, concurrency: int = 1) -> BenchmarkSpec:
+def make_benchmark(
+    *, rate: float = 2, concurrency: int = 1, **arrival: object
+) -> BenchmarkSpec:
     return BenchmarkSpec.model_validate(
         {
             "name": "rate-test",
@@ -130,6 +150,7 @@ def make_benchmark(*, rate: float = 2, concurrency: int = 1) -> BenchmarkSpec:
                 "mode": "warm",
                 "client_concurrency": concurrency,
                 "request_rate_per_second": rate,
+                **arrival,
             },
             "dataset": "/tmp/cases.jsonl",
             "scorer": "classification",
@@ -143,6 +164,87 @@ def make_cases() -> list[BenchmarkCase]:
         BenchmarkCase(id="two", input="Two", expected="yes"),
         BenchmarkCase(id="three", input="Three", expected="yes"),
     ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"arrival_distribution": "unknown"},
+        {"arrival_distribution": "gamma"},
+        {"arrival_distribution": "gamma", "gamma_shape": 0},
+        {"arrival_distribution": "gamma", "gamma_shape": -1},
+        {"arrival_distribution": "gamma", "gamma_shape": float("inf")},
+        {"arrival_distribution": "gamma", "gamma_shape": float("nan")},
+        {"arrival_distribution": "gamma", "gamma_shape": True},
+        {"arrival_distribution": "poisson", "gamma_shape": 1},
+        {"arrival_seed": "123"},
+        {"request_rate_per_second": float("inf")},
+        {"request_rate_per_second": None, "arrival_distribution": "poisson"},
+    ],
+)
+def test_invalid_arrival_settings(options: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        make_benchmark(**options)
+
+
+@pytest.mark.parametrize("distribution", ["poisson", "gamma"])
+def test_seeded_arrivals_use_mean_rate_and_not_completion_time(
+    distribution: str,
+) -> None:
+    settings = {"gamma_shape": 2.5} if distribution == "gamma" else {}
+    benchmark = make_benchmark(
+        rate=4, arrival_distribution=distribution, arrival_seed=43, **settings
+    )
+    rng = Random(43)
+    expected = [0]
+    elapsed = 0.0
+    for _ in range(2):
+        elapsed += (
+            rng.expovariate(4)
+            if distribution == "poisson"
+            else rng.gammavariate(2.5, 0.1)
+        )
+        expected.append(round(elapsed * 1e9))
+    assert plan_arrivals(benchmark.execution, 3) == expected
+    assert (
+        plan_arrivals(benchmark.execution.model_copy(update={"arrival_seed": 44}), 3)
+        != expected
+    )
+    for duration in (0, 10_000_000_000):
+        clock = FakeClock()
+        measurements = execute_benchmark(
+            OllamaBackend(benchmark, TimedClient(clock, duration)),
+            benchmark,
+            make_cases(),
+            monotonic_ns=clock,
+            sleep=clock.sleep,
+        )
+        assert [m.scheduled_offset_ns for m in measurements] == expected * 2
+        assert [m.scheduling_delay_ns for m in measurements] == [
+            max(0, i * duration - offset) for i, offset in enumerate(expected)
+        ] * 2
+        summary = aggregate_performance(measurements)[0]
+        assert summary.offered_requests_per_second == 4
+        assert summary.realized_scheduled_requests_per_second == pytest.approx(
+            2e9 / expected[-1]
+        )
+
+
+def test_closed_loop_and_default_arrival_compatibility() -> None:
+    closed = ExecutionConfig(warmup_runs=1, repetitions=1)
+    assert plan_arrivals(closed, 8) is None
+    fixed = make_benchmark(rate=3).execution
+    assert fixed.arrival_distribution == "deterministic"
+    assert "arrival_distribution" not in fixed.model_dump()
+    assert plan_arrivals(fixed, 4) == [0, 333333333, 666666667, 1000000000]
+    assert realized_scheduled_rate([("a", 0), ("b", 0)]) is None
+    assert realized_scheduled_rate([("a", 0), ("a", 0)]) is None
+    assert (
+        realized_scheduled_rate(
+            [("a", 500000000), ("a", 0), ("b", 0), ("b", 1500000000)]
+        )
+        == 1
+    )
 
 
 def test_fixed_rate_preserves_targets_and_records_capacity_delay() -> None:
@@ -225,8 +327,14 @@ def test_resumed_fixed_rate_phase_schedules_missing_trials_from_new_segment() ->
     ]
 
 
-def test_fixed_rate_never_exceeds_maximum_in_flight() -> None:
-    benchmark = make_benchmark(rate=1_000_000_000, concurrency=2)
+@pytest.mark.parametrize("distribution", ["deterministic", "poisson", "gamma"])
+def test_fixed_rate_never_exceeds_maximum_in_flight(distribution: str) -> None:
+    benchmark = make_benchmark(
+        rate=1_000_000_000,
+        concurrency=2,
+        arrival_distribution=distribution,
+        gamma_shape=0.5 if distribution == "gamma" else None,
+    )
     client = BoundedClient(expected_concurrency=2)
     clock = FakeClock()
     peaks: dict[tuple[str, int], int] = {}
@@ -242,6 +350,131 @@ def test_fixed_rate_never_exceeds_maximum_in_flight() -> None:
 
     assert client.maximum_active == 2
     assert peaks == {("model-a", 2): 2, ("model-b", 2): 2}
+
+
+def test_noncontiguous_remaining_trials_preserve_original_gaps() -> None:
+    benchmark = make_benchmark(arrival_distribution="poisson", arrival_seed=10)
+    clock = FakeClock()
+    offsets = plan_arrivals(benchmark.execution, 3)
+    measurements = execute_benchmark(
+        OllamaBackend(benchmark, TimedClient(clock, 0)),
+        benchmark,
+        make_cases(),
+        included_sequence_indices={1, 3, 5},
+        execution_segment_id="resume-2",
+        monotonic_ns=clock,
+        sleep=clock.sleep,
+    )
+    assert [m.scheduled_offset_ns for m in measurements] == [0, offsets[2], 0]
+
+
+def test_resume_rejects_conflicting_arrival_before_inference(tmp_path: Path) -> None:
+    benchmark = make_benchmark(arrival_distribution="poisson")
+    benchmark.dataset = str(tmp_path / "cases.jsonl")
+    store = RunPersistence.create(tmp_path, benchmark, make_cases(), "test")
+    clock = FakeClock()
+    client = TimedClient(clock, 0)
+    backend = OllamaBackend(benchmark, client)
+    records = []
+    execute_benchmark(
+        backend,
+        benchmark,
+        make_cases(),
+        record_trial=records.append,
+        monotonic_ns=clock,
+        sleep=clock.sleep,
+    )
+    record = records[1]
+    record.scheduled_offset_ns += 1
+    record.measurement.scheduled_offset_ns = record.scheduled_offset_ns
+    store.append_trial(record)
+    store.mark_interrupted(KeyboardInterrupt())
+    client.needs_warmup.clear()
+    with pytest.raises(ValueError, match="conflicts with the stored arrival schedule"):
+        resume_persisted_benchmark(
+            backend, store.run_directory, monotonic_ns=clock, sleep=clock.sleep
+        )
+    assert not client.needs_warmup
+    assert load_run_manifest(store.manifest_path).status == "interrupted"
+
+
+def test_interrupted_gamma_run_replays_persisted_schedule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    benchmark = make_benchmark(
+        arrival_distribution="gamma", arrival_seed=43, gamma_shape=2.5
+    )
+    benchmark.dataset = str(tmp_path / "cases.jsonl")
+    clock = FakeClock()
+    backend = OllamaBackend(benchmark, TimedClient(clock, 0))
+    directory = tmp_path / "gamma"
+
+    def interrupt(_: float) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_resolved_benchmark(
+            backend,
+            benchmark,
+            make_cases(),
+            "test",
+            tmp_path,
+            run_id="gamma",
+            monotonic_ns=clock,
+            sleep=interrupt,
+        )
+    manifest = load_run_manifest(directory / "manifest.json")
+    assert manifest.status == "interrupted"
+    assert manifest.benchmark_spec.execution == benchmark.execution
+    offsets = manifest.arrival_offsets_ns
+    assert offsets == plan_arrivals(benchmark.execution, 3)
+    assert len(load_trial_records(directory / "trials.jsonl")) == 1
+    for bad in (None, [0, 1], [1, 2, 3], [0, 5, 4]):
+        with pytest.raises(ValidationError, match="arrival schedule"):
+            RunManifest.model_validate(
+                {**manifest.model_dump(), "arrival_offsets_ns": bad}
+            )
+
+    def no_generation(*args: object) -> None:
+        pytest.fail("resampling persisted arrivals")
+
+    monkeypatch.setattr(runner, "plan_arrivals", no_generation)
+    monkeypatch.setattr(persistence, "plan_arrivals", no_generation)
+    clock.advance(100_000_000_000)
+    result = resume_persisted_benchmark(
+        backend, directory, monotonic_ns=clock, sleep=clock.sleep
+    )
+    remaining_gap = offsets[2] - offsets[1]
+    assert [m.scheduled_offset_ns for m in result.measurements] == [
+        0,
+        0,
+        remaining_gap,
+        *offsets,
+    ]
+    assert all(m.scheduling_delay_ns == 0 for m in result.measurements)
+    assert load_run_manifest(directory / "manifest.json").arrival_offsets_ns == offsets
+    assert (
+        BenchmarkResult.model_validate_json((directory / "result.json").read_bytes())
+        == result
+    )
+    report = generate_stored_run_report(directory)
+    assert "gamma scheduled" in render_benchmark_report(report)
+    assert report.groups[0].arrival_distribution == "gamma"
+    assert report.groups[0].scheduling_delay_ns.sample_count == 3
+    assert report.groups[0].realized_scheduled_requests_per_second == pytest.approx(
+        1e9 / remaining_gap
+    )
+    assert report.groups[1].realized_scheduled_requests_per_second == pytest.approx(
+        2e9 / offsets[2]
+    )
+    for group, summary in zip(report.groups, result.performance_summaries, strict=True):
+        assert (
+            group.realized_scheduled_requests_per_second
+            == summary.realized_scheduled_requests_per_second
+        )
+        assert (
+            group.achieved_requests_per_second == summary.achieved_requests_per_second
+        )
 
 
 def test_rate_fields_survive_durable_and_report_round_trips(tmp_path: Path) -> None:
@@ -302,3 +535,8 @@ def test_rate_fields_survive_durable_and_report_round_trips(tmp_path: Path) -> N
     assert loaded_report.groups[0].scheduling_delay_ns is not None
     assert loaded_report.groups[0].scheduling_delay_ns.sample_count == 3
     assert loaded_report.groups[0].peak_in_flight_requests == 1
+    legacy = RunManifest.model_validate_json(
+        manifest.model_dump_json(exclude={"arrival_offsets_ns"})
+    )
+    assert legacy.arrival_offsets_ns is None
+    assert build_benchmark_report(legacy, loaded_records).groups == report.groups

@@ -103,13 +103,19 @@ BackendConfig = Annotated[
 ]
 
 
+ArrivalDistribution = Literal["deterministic", "poisson", "gamma"]
+
+
 class ExecutionConfig(StrictModel):
     warmup_runs: int = Field(ge=0)
     repetitions: int = Field(ge=1)
     mode: Literal["cold", "warm"] = "warm"
     client_concurrency: int = Field(default=1, ge=1)
     client_concurrency_levels: list[int] | None = Field(default=None, min_length=1)
-    request_rate_per_second: float | None = Field(default=None, gt=0.0)
+    request_rate_per_second: FiniteFloat | None = Field(default=None, gt=0.0)
+    arrival_distribution: ArrivalDistribution = "deterministic"
+    arrival_seed: int = 0
+    gamma_shape: FiniteFloat | None = Field(default=None, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -153,6 +159,14 @@ class ExecutionConfig(StrictModel):
             raise ValueError(
                 "fixed request rates cannot be combined with concurrency sweeps"
             )
+        if self.request_rate_per_second is None and (
+            self.arrival_distribution != "deterministic" or self.arrival_seed != 0
+        ):
+            raise ValueError("arrival settings require request_rate_per_second")
+        if self.arrival_distribution == "gamma" and self.gamma_shape is None:
+            raise ValueError("gamma arrivals require gamma_shape")
+        if self.arrival_distribution != "gamma" and self.gamma_shape is not None:
+            raise ValueError("gamma_shape is only valid for gamma arrivals")
         return self
 
     @property
@@ -162,6 +176,12 @@ class ExecutionConfig(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_concurrency(self, handler: Any) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
+        # Keep the serialized defaults (and existing sweep candidate IDs) stable.
+        if self.arrival_distribution == "deterministic" and self.arrival_seed == 0:
+            data.pop("arrival_distribution", None)
+            data.pop("arrival_seed", None)
+        if self.gamma_shape is None:
+            data.pop("gamma_shape", None)
         if self.request_rate_per_second is None:
             data.pop("request_rate_per_second", None)
         if self.client_concurrency_levels is None:

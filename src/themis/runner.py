@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
 
+from themis.arrivals import plan_arrivals, realized_scheduled_rate, validate_schedule
 from themis.backend import (
     GenerationRequest,
     GenerationResponse,
@@ -228,6 +229,7 @@ class ModelPerformanceSummary(StrictModel):
     failed_run_count: int = Field(default=0, ge=0)
     failure_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     offered_requests_per_second: float | None = Field(default=None, gt=0.0)
+    realized_scheduled_requests_per_second: float | None = Field(default=None, gt=0.0)
     achieved_requests_per_second: float | None = Field(default=None, ge=0.0)
     scheduling_delay_ns: MetricStatistics | None = None
     peak_in_flight_requests: int | None = Field(default=None, ge=1)
@@ -478,6 +480,7 @@ def _measure_model_cases(
     scorer: Scorer,
     included_sequence_indices: set[int] | None,
     execution_segment_id: str,
+    arrival_offsets_ns: list[int] | None = None,
 ) -> tuple[list[ModelMeasurement], int | None]:
     jobs: list[tuple[int, BenchmarkCase, int]] = []
     sequence_index = sequence_start
@@ -488,7 +491,7 @@ def _measure_model_cases(
     if included_sequence_indices is not None:
         jobs = [job for job in jobs if job[0] in included_sequence_indices]
 
-    if benchmark.execution.request_rate_per_second is not None:
+    if arrival_offsets_ns is not None:
         return _measure_rate_limited_jobs(
             backend,
             benchmark,
@@ -501,6 +504,7 @@ def _measure_model_cases(
             sleep,
             scorer,
             execution_segment_id,
+            [arrival_offsets_ns[sequence - sequence_start] for sequence, _, _ in jobs],
         )
 
     if client_concurrency == 1:
@@ -560,6 +564,7 @@ def _measure_rate_limited_jobs(
     sleep: Callable[[float], None],
     scorer: Scorer,
     execution_segment_id: str,
+    offsets_ns: list[int],
 ) -> tuple[list[ModelMeasurement], int]:
     request_rate = benchmark.execution.request_rate_per_second
     if request_rate is None:
@@ -568,7 +573,8 @@ def _measure_rate_limited_jobs(
     synchronized_recorder = (
         _SynchronizedTrialRecorder(record_trial) if record_trial is not None else None
     )
-    interval_ns = 1_000_000_000 / request_rate
+    # A resumed phase starts now, retaining even gaps across non-contiguous jobs.
+    origin = offsets_ns[0]
     futures: list[Future[ModelMeasurement]] = []
     pending: set[Future[ModelMeasurement]] = set()
     peak_in_flight = 0
@@ -581,7 +587,7 @@ def _measure_rate_limited_jobs(
             while len(pending) >= client_concurrency:
                 _, pending = wait(pending, return_when=FIRST_COMPLETED)
 
-            scheduled_offset_ns = round(job_index * interval_ns)
+            scheduled_offset_ns = offsets_ns[job_index] - origin
             scheduled_at_ns = measured_started_ns + scheduled_offset_ns
             now_ns = monotonic_ns()
             if now_ns < scheduled_at_ns:
@@ -626,6 +632,7 @@ def _execute_warm_model(
     scorer: Scorer,
     included_sequence_indices: set[int] | None,
     execution_segment_id: str,
+    arrival_offsets_ns: list[int] | None,
 ) -> tuple[list[ModelMeasurement], int, int | None]:
     if backend.capabilities.unload:
         backend.unload(model_name)
@@ -655,6 +662,7 @@ def _execute_warm_model(
                 scorer,
                 included_sequence_indices,
                 execution_segment_id,
+                arrival_offsets_ns,
             )
             measured_wall_duration_ns = max(1, monotonic_ns() - measured_started_ns)
         except BaseException:
@@ -727,6 +735,7 @@ def execute_benchmark(
     scorer: Scorer | None = None,
     included_sequence_indices: set[int] | None = None,
     execution_segment_id: str = "initial",
+    arrival_offsets_ns: list[int] | None = None,
 ) -> list[ModelMeasurement]:
     validate_backend_capabilities(backend, benchmark)
     selected_scorer = scorer or create_scorer(
@@ -772,6 +781,10 @@ def execute_benchmark(
 
     concurrency_levels = benchmark.execution.resolved_client_concurrency_levels
     trials_per_level = len(cases) * benchmark.execution.repetitions
+    if arrival_offsets_ns is None:
+        arrival_offsets_ns = plan_arrivals(benchmark.execution, trials_per_level)
+    else:
+        validate_schedule(benchmark.execution, trials_per_level, arrival_offsets_ns)
     for model_index, model_name in enumerate(benchmark.models):
         if not cases:
             continue
@@ -806,6 +819,7 @@ def execute_benchmark(
                     selected_scorer,
                     included_sequence_indices,
                     execution_segment_id,
+                    arrival_offsets_ns,
                 )
             else:
                 backend.unload(model_name)
@@ -1013,12 +1027,12 @@ def aggregate_performance(
             if measured_wall_duration_ns is not None
             else None
         )
-        counts, distributions = trial_statistics(
-            model_measurements,
+        phase_records = (
             records_by_phase[(model_name, client_concurrency)]
             if records_by_phase is not None
-            else None,
+            else None
         )
+        counts, distributions = trial_statistics(model_measurements, phase_records)
         summaries.append(
             ModelPerformanceSummary(
                 model_name=model_name,
@@ -1032,6 +1046,10 @@ def aggregate_performance(
                 measured_wall_duration_ns=measured_wall_duration_ns,
                 completed_trials_per_second=achieved_requests_per_second,
                 offered_requests_per_second=offered_requests_per_second,
+                realized_scheduled_requests_per_second=realized_scheduled_rate(
+                    (item.execution_segment_id, item.scheduled_offset_ns)
+                    for item in phase_records or model_measurements
+                ),
                 achieved_requests_per_second=achieved_requests_per_second,
                 peak_in_flight_requests=(
                     model_peak_in_flight.get((model_name, client_concurrency))

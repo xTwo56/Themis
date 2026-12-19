@@ -139,6 +139,12 @@ def render_sweep_report(report: SweepReport) -> str:
                 f"prompt tok/s={_value(group.prompt_tokens_per_second)}, "
                 f"output tok/s={_value(group.output_tokens_per_second)}"
             )
+            if group.arrival_distribution is not None:
+                lines.append(
+                    f"    {group.arrival_distribution} arrivals, "
+                    f"scheduled RPS={_value(group.realized_scheduled_requests_per_second)}, "
+                    f"scheduling delay median/p95 (ms)={_timings(group.scheduling_delay_ns)}"
+                )
             inputs = group.prompt_token_count
             outputs = group.output_token_count
             short = group.below_budget_sequence_indices
