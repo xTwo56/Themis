@@ -5,7 +5,7 @@ import httpx
 import pytest
 import yaml
 
-from themis import cli, persistence, sweep, workload
+from themis import cli, persistence, reporting, sweep, workload
 from themis.config import load_sweep
 from themis.persistence import load_run_manifest, load_trial_records
 from themis.planning import plan_sweep
@@ -120,6 +120,7 @@ def test_run_command_persists_complete_run_and_prints_directory(
         (run_directory / "report.json").read_text(encoding="utf-8")
     )
     assert [group.model_name for group in report.groups] == ["model-a", "model-b"]
+    assert all(group.diagnostics for group in report.groups)
     assert client.requests[0]["method"] == "GET"
 
 
@@ -391,6 +392,68 @@ def read_sweep(directory: Path) -> sweep.SweepManifest:
 
 def read_sweep_report(directory: Path) -> SweepReport:
     return SweepReport.model_validate_json((directory / "report.json").read_bytes())
+
+
+@pytest.mark.parametrize("sweeping", [False, True])
+def test_diagnostics_are_optional_and_regenerate_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sweeping: bool,
+) -> None:
+    config = write_sweep(tmp_path) if sweeping else write_benchmark(tmp_path)
+    root = tmp_path / "out"
+
+    def groups(directory: Path):
+        if sweeping:
+            return [
+                g for c in read_sweep_report(directory).candidates for g in c.groups
+            ]
+        return BenchmarkReport.model_validate_json(
+            (directory / "report.json").read_bytes()
+        ).groups
+
+    class Interrupted(StubClient):
+        def post(
+            self, url: str, *, json: dict[str, Any], timeout: float
+        ) -> StubResponse:
+            if len(self.requests) == 3:
+                raise KeyboardInterrupt
+            return super().post(url, json=json, timeout=timeout)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            reporting, "evaluate_diagnostics", lambda *_: pytest.fail("diagnostics ran")
+        )
+        patch.setattr(cli, "create_ollama_client", lambda _: Interrupted())
+        command = ["run", str(config), "--output", str(root), "--no-diagnostics"]
+        assert cli.main(command) == 130
+        (directory,) = root.iterdir()
+        patch.setattr(cli, "create_ollama_client", lambda _: StubClient())
+        assert cli.main(["resume", str(directory), "--no-diagnostics"]) == 0
+        assert cli.main(command) == 0
+        for run in root.iterdir():
+            assert all(g.diagnostics is None for g in groups(run))
+            assert cli.main(["report", str(run), "--no-diagnostics"]) == 0
+            if sweeping:
+                for child in read_sweep(run).candidates:
+                    assert (
+                        '"diagnostics"'
+                        not in (run / child.run_id / "report.json").read_text()
+                    )
+        assert "Diagnostics" not in capsys.readouterr().out
+
+    before = [g.model_dump() for g in groups(directory)]
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("opened backend")
+    )
+    assert cli.main(["report", str(directory)]) == 0
+    assert "Diagnostics" in capsys.readouterr().out
+    after = groups(directory)
+    assert all(g.diagnostics for g in after)
+    assert [g.model_dump(exclude={"diagnostics"}) for g in after] == before
+    assert cli.main(["report", str(directory)]) == 0
+    assert groups(directory) == after
 
 
 def test_bursty_sweep_preserves_periods_in_offline_reports(

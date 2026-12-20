@@ -86,6 +86,13 @@ def build_parser() -> argparse.ArgumentParser:
     resume_parser.add_argument(
         "directory", type=Path, help="interrupted run or sweep directory"
     )
+    for command in (run_parser, report_parser, resume_parser):
+        command.add_argument(
+            "--no-diagnostics",
+            dest="diagnostics",
+            action="store_false",
+            help="skip performance diagnostics when generating reports",
+        )
     return parser
 
 
@@ -103,10 +110,12 @@ def _backend_session(benchmark: BenchmarkSpec) -> Iterator[InferenceBackend]:
             yield OllamaBackend(benchmark, client)
 
 
-def _run(config_path: Path, output_root: Path) -> Path:
+def _run(config_path: Path, output_root: Path, diagnostics: bool) -> Path:
     config = load_run_config(config_path)
     if isinstance(config, LoadedSweep):
-        return run_sweep(config, output_root, _backend_session, _progress)
+        return run_sweep(
+            config, output_root, _backend_session, _progress, diagnostics=diagnostics
+        )
 
     cases = load_cases(config)
     with _backend_session(config) as backend:
@@ -119,15 +128,17 @@ def _run(config_path: Path, output_root: Path) -> Path:
             output_root,
         )
 
-    report = generate_stored_run_report(run_directory)
+    report = generate_stored_run_report(run_directory, diagnostics=diagnostics)
     export_benchmark_report(report, run_directory)
     return run_directory
 
 
-def _report(run_directory: Path) -> str:
+def _report(run_directory: Path, diagnostics: bool) -> str:
     if _is_sweep(run_directory):
-        return render_sweep_report(write_sweep_report(run_directory))
-    report = generate_stored_run_report(run_directory)
+        return render_sweep_report(
+            write_sweep_report(run_directory, diagnostics=diagnostics)
+        )
+    report = generate_stored_run_report(run_directory, diagnostics=diagnostics)
     export_benchmark_report(report, run_directory)
     return render_benchmark_report(report)
 
@@ -150,16 +161,18 @@ def _is_sweep(run_directory: Path) -> bool:
     return False
 
 
-def _resume(run_directory: Path) -> Path:
+def _resume(run_directory: Path, diagnostics: bool) -> Path:
     if _is_sweep(run_directory):
-        return resume_sweep(run_directory, _backend_session, _progress)
+        return resume_sweep(
+            run_directory, _backend_session, _progress, diagnostics=diagnostics
+        )
     manifest = load_run_manifest(run_directory / "manifest.json")
     if manifest.status != "interrupted":
         raise ValueError(f"run status {manifest.status!r} is not resumable")
     with _backend_session(manifest.benchmark_spec) as backend:
         backend.health_check()
         resume_persisted_benchmark(backend, run_directory)
-    report = generate_stored_run_report(run_directory)
+    report = generate_stored_run_report(run_directory, diagnostics=diagnostics)
     export_benchmark_report(report, run_directory)
     return run_directory
 
@@ -179,9 +192,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "run":
-            print(_run(args.config, args.output))
+            print(_run(args.config, args.output, args.diagnostics))
         elif args.command == "report":
-            print(_report(args.directory))
+            print(_report(args.directory, args.diagnostics))
         elif args.command == "compare":
             rendered, violated = _compare(
                 args.baseline_run,
@@ -192,7 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if violated:
                 return 1
         else:
-            print(_resume(args.directory))
+            print(_resume(args.directory, args.diagnostics))
     except KeyboardInterrupt:
         if args.command in ("run", "resume"):
             _progress("Interrupted. Resume saved work with themis resume <directory>.")

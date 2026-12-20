@@ -13,7 +13,11 @@ from themis.planning import ExperimentPlan, plan_sweep, prepare_sweep
 from themis.resources import GpuDeviceSample, ResourceSample
 from themis.runner import ModelMeasurement, TrialRecord
 from themis.sweep_manifest import CandidateRun, SweepManifest
-from themis.sweep_reporting import generate_stored_sweep_report
+from themis.sweep_reporting import (
+    SweepReport,
+    generate_stored_sweep_report,
+    render_sweep_report,
+)
 
 
 def write_sweep(
@@ -355,8 +359,8 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
                         schema_version="1.0",
                         status="succeeded",
                         execution_mode="warm",
-                        started_at=start,
-                        finished_at=start + timedelta(seconds=1),
+                        started_at=start + timedelta(seconds=i),
+                        finished_at=start + timedelta(seconds=i + 1),
                         measurement=measurement,
                         **measurement.model_dump(include=set(TrialRecord.model_fields)),
                     )
@@ -381,6 +385,18 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
                             vram_total_bytes=256,
                         )
                     ],
+                )
+            )
+            store.append_resource(
+                ResourceSample(
+                    schema_version="1.0",
+                    timestamp=start + timedelta(seconds=1),
+                    model_name="second",
+                    client_concurrency=2,
+                    request_rate_per_second=3.0,
+                    system_cpu_percent=75,
+                    system_ram_used_bytes=100,
+                    process_rss_bytes=45,
                 )
             )
         store.mark_completed()
@@ -410,7 +426,12 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
     assert all(
         g.observation_counts["prompt_token_count"].missing_count == 2 for g in groups
     )
-    assert groups[0].resource_summary.system_cpu_percent.mean == 55
+    assert groups[0].resource_summary.system_cpu_percent.mean == 65
+    cpu = groups[0].resource_correlations[0].metrics[0]
+    assert cpu.client_duration_ns.coefficient == pytest.approx(1)
+    assert all(g.resource_correlations[0].sampled_trial_count == 0 for g in groups[1:])
+    assert "Pearson r (benchmark_host, initial)" in render_sweep_report(report)
+    assert SweepReport.model_validate_json(report.model_dump_json()) == report
     assert groups[0].resource_summary.gpu_devices[0].vram_used_bytes.peak == 100
     assert all(g.resource_summary is None for g in groups[1:])
 

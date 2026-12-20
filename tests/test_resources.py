@@ -5,15 +5,31 @@ from typing import Any
 
 import pytest
 
+from themis.arrivals import TrafficPeriod
 from themis.config import BenchmarkCase, BenchmarkSpec
 from themis.ollama import OllamaBackend
 from themis.persistence import (
     RunPersistence,
     load_resource_samples,
 )
-from themis.reporting import BenchmarkReport, generate_stored_run_report
-from themis.resources import ResourceSample, ResourceSampler, aggregate_resources
-from themis.runner import BenchmarkResult, execute_benchmark
+from themis.reporting import (
+    BenchmarkReport,
+    build_model_groups,
+    generate_stored_run_report,
+    render_benchmark_report,
+)
+from themis.resources import (
+    GpuDeviceSample,
+    ResourceSample,
+    ResourceSampler,
+    aggregate_resources,
+)
+from themis.runner import (
+    BenchmarkResult,
+    ModelMeasurement,
+    TrialRecord,
+    execute_benchmark,
+)
 
 
 class StubResponse:
@@ -340,3 +356,172 @@ def test_resource_loader_reports_malformed_line_number(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="resource sample at line 2"):
         load_resource_samples(path)
+
+
+def timed_trial(
+    index: int, *, segment: str = "initial", failed: bool = False
+) -> TrialRecord:
+    start = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=index - 1)
+    identity = {
+        "model_name": "model-a",
+        "case_id": "one",
+        "repetition": index,
+        "sequence_index": index,
+        "client_concurrency": 2,
+        "request_rate_per_second": 5.0,
+        "execution_segment_id": segment,
+        "scheduled_offset_ns": (index - 1) * 200_000_000,
+        "scheduling_delay_ns": index - 1,
+    }
+    return TrialRecord(
+        **identity,
+        schema_version="1.0",
+        execution_mode="warm",
+        started_at=start,
+        finished_at=start + timedelta(seconds=1),
+        status="failed" if failed else "succeeded",
+        error={"error_type": "RuntimeError", "message": "failed"} if failed else None,
+        measurement=None
+        if failed
+        else ModelMeasurement(
+            **identity,
+            response_text="yes",
+            raw_response={},
+            is_correct=True,
+            client_duration_ns=index * 100,
+            ttft_ns=None if index == 2 else index * 10,
+            prompt_token_count=2,
+            prompt_duration_ns=1_000_000_000,
+            output_token_count=5 - index,
+            output_duration_ns=1_000_000_000,
+        ),
+    )
+
+
+def timed_sample(
+    seconds: float, cpu: float, *, segment: str = "initial"
+) -> ResourceSample:
+    sample = resource_sample(
+        concurrency=2,
+        rate=5,
+        cpu=cpu,
+        ram=int(100 - cpu),
+        timestamp=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds),
+    )
+    sample.execution_segment_id = segment
+    return sample
+
+
+def test_offline_correlations_use_trial_means_and_pairwise_coverage(
+    tmp_path: Path,
+) -> None:
+    benchmark = make_benchmark(rate=5)
+    benchmark.execution.repetitions = 5
+    store = RunPersistence.create(tmp_path, benchmark, cases(), "offline")
+    for index in (2, 1, 3, 4, 5):
+        store.append_trial(timed_trial(index, failed=index == 5))
+    # Window means are 10, 20, 30, missing, 50 (failure). Samples at the
+    # finish belong to the next trial. Do not borrow readings across gaps.
+    for seconds, cpu in [
+        (5, 1),
+        (4, 50),
+        (2, 30),
+        (1, 20),
+        (0.5, 15),
+        (0, 5),
+        (-1, 90),
+    ]:
+        store.append_resource(timed_sample(seconds, cpu))
+    report = generate_stored_run_report(store.run_directory)
+    assert BenchmarkReport.model_validate_json(report.model_dump_json()) == report
+    (segment,) = report.groups[0].resource_correlations
+    assert segment.scope == "benchmark_host"
+    assert (segment.trial_count, segment.sampled_trial_count) == (5, 4)
+    cpu, ram, rss = segment.metrics
+    assert cpu.client_duration_ns.coefficient == pytest.approx(1)
+    assert cpu.client_duration_ns.paired_count == 3
+    assert cpu.client_duration_ns.coverage == 0.6
+    assert cpu.ttft_ns.paired_count == 2
+    assert cpu.ttft_ns.coefficient == pytest.approx(1)
+    assert cpu.output_tokens_per_second.coefficient == pytest.approx(-1)
+    assert cpu.scheduling_delay_ns.coefficient == pytest.approx(1)
+    assert cpu.scheduling_delay_ns.paired_count == 4
+    assert ram.client_duration_ns.coefficient == pytest.approx(-1)
+    assert rss.client_duration_ns.coefficient is None
+    assert cpu.prompt_tokens_per_second.coefficient is None
+    assert "Pearson r (benchmark_host, initial)" in render_benchmark_report(report)
+    assert report.groups[1].resource_correlations is None
+
+
+def test_resource_pairs_isolate_devices_segments_and_phase_keys() -> None:
+    benchmark = make_benchmark(rate=5)
+    records = [timed_trial(i) for i in (1, 2, 3)]
+    records.extend(timed_trial(i, segment="resume-2") for i in (1, 2, 3))
+    samples = [timed_sample(i, 10 * i) for i in range(3)]
+    for i, sample in enumerate(samples):
+        sample.gpu_devices = [
+            GpuDeviceSample(
+                device_id=str(device),
+                name="same gpu",
+                utilization_percent=util,
+                vram_used_bytes=int(100 - util),
+                vram_total_bytes=100,
+            )
+            for device, util in enumerate((10 * i, 100 - 10 * i))
+            if device == 0 or i != 1
+        ]
+    samples.extend(
+        [
+            timed_sample(0, 30, segment="resume-2"),
+            timed_sample(1, 20, segment="resume-2"),
+            timed_sample(0, 99).model_copy(update={"model_name": "model-b"}),
+            timed_sample(0, 99).model_copy(update={"client_concurrency": 1}),
+            timed_sample(0, 99).model_copy(update={"request_rate_per_second": 6.0}),
+        ]
+    )
+    group = build_model_groups(benchmark, records, samples)[0]
+    initial, resumed = group.resource_correlations
+    assert initial.execution_segment_id == "initial"
+    assert initial.metrics[0].client_duration_ns.coefficient == pytest.approx(1)
+    assert resumed.execution_segment_id == "resume-2"
+    assert resumed.metrics[0].client_duration_ns.coefficient == pytest.approx(-1)
+    assert resumed.metrics[0].ttft_ns.paired_count == 1
+    assert resumed.metrics[0].ttft_ns.coefficient is None
+    assert len(resumed.metrics) == 3
+    gpu0, vram0, gpu1, vram1 = initial.metrics[3:]
+    assert (gpu0.device_id, gpu1.device_id) == ("0", "1")
+    assert gpu0.client_duration_ns.coefficient == pytest.approx(1)
+    assert vram0.client_duration_ns.coefficient == pytest.approx(-1)
+    assert gpu1.client_duration_ns.coefficient == pytest.approx(-1)
+    assert vram1.client_duration_ns.coefficient == pytest.approx(1)
+    assert gpu1.client_duration_ns.coverage == 2 / 3
+
+
+def test_periods_and_missing_resource_windows_do_not_create_pairs() -> None:
+    records = [timed_trial(i) for i in (1, 2)]
+    for record, period in zip(records, ("base", "burst"), strict=True):
+        record.traffic_period = record.measurement.traffic_period = TrafficPeriod(
+            period=period, cycle_index=0, original_offset_ns=record.scheduled_offset_ns
+        )
+    group = build_model_groups(make_benchmark(rate=5), records, [timed_sample(1, 25)])[
+        0
+    ]
+    base, burst = group.resource_correlations
+    assert [base.traffic_period, burst.traffic_period] == ["base", "burst"]
+    assert base.metrics[0].client_duration_ns.coverage == 0
+    assert base.metrics[0].client_duration_ns.coefficient is None
+    assert burst.metrics[0].client_duration_ns.paired_count == 1
+    assert burst.metrics[0].client_duration_ns.coefficient is None
+
+
+def test_concurrent_trials_share_readings_and_zero_correlation_is_valid() -> None:
+    trials = [timed_trial(i) for i in (1, 2, 3)]
+    trials[0].finished_at += timedelta(seconds=1)
+    samples = [timed_sample(0, 0), timed_sample(1, 40), timed_sample(2, 20)]
+    # Overlapping trial means are 20, 40, 20: nonconstant but uncorrelated
+    # with increasing latency. The shared reading is not consumed or duplicated.
+    group = build_model_groups(make_benchmark(rate=5), trials, samples)[0]
+    estimate = group.resource_correlations[0].metrics[0].client_duration_ns
+    assert estimate.paired_count == 3
+    assert estimate.coverage == 1
+    assert estimate.coefficient == pytest.approx(0)

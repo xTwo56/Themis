@@ -37,6 +37,7 @@ def _execute(
     manifest: SweepManifest,
     session: BackendSession,
     progress: Callable[[str], None],
+    diagnostics: bool,
 ) -> Path:
     try:
         manifest.status = "running"
@@ -70,7 +71,9 @@ def _execute(
                         directory,
                         run_id=candidate.run_id,
                     )
-            export_benchmark_report(generate_stored_run_report(run), run)
+            export_benchmark_report(
+                generate_stored_run_report(run, diagnostics=diagnostics), run
+            )
             candidate.status = "completed"
             _save(directory, manifest)
             progress(f"{label} completed")
@@ -97,10 +100,10 @@ def _execute(
         _save(directory, manifest)
         # A partial report must not mask the execution failure or interruption.
         with suppress(Exception):
-            write_sweep_report(directory)
+            write_sweep_report(directory, diagnostics=diagnostics)
         raise
     # Reporting failures cannot change the durable execution outcome.
-    write_sweep_report(directory)
+    write_sweep_report(directory, diagnostics=diagnostics)
     return directory
 
 
@@ -109,6 +112,8 @@ def run_sweep(
     output_root: Path,
     session: BackendSession,
     progress: Callable[[str], None],
+    *,
+    diagnostics: bool = True,
 ) -> Path:
     plan, dataset = prepare_sweep(
         path if isinstance(path, LoadedSweep) else load_sweep(path)
@@ -126,13 +131,15 @@ def run_sweep(
     directory = output_root / manifest.sweep_id
     directory.mkdir(parents=True, exist_ok=False)
     with ResumeLock(directory):
-        return _execute(directory, manifest, session, progress)
+        return _execute(directory, manifest, session, progress, diagnostics)
 
 
 def resume_sweep(
     directory: Path,
     session: BackendSession,
     progress: Callable[[str], None],
+    *,
+    diagnostics: bool = True,
 ) -> Path:
     with ResumeLock(directory):
         manifest = load_sweep_manifest(directory)
@@ -155,5 +162,7 @@ def resume_sweep(
                 raise ValueError(f"incompatible child run status: {status}")
             candidate.status = status
             if status == "completed" and not (run / "report.json").exists():
-                export_benchmark_report(generate_stored_run_report(run), run)
-        return _execute(directory, manifest, session, progress)
+                export_benchmark_report(
+                    generate_stored_run_report(run, diagnostics=diagnostics), run
+                )
+        return _execute(directory, manifest, session, progress, diagnostics)

@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from themis.config import BenchmarkDataset, StrictModel
+from themis.diagnostics import render_diagnostics
 from themis.persistence import (
     atomic_write_text,
     load_resource_samples,
@@ -16,6 +17,7 @@ from themis.reporting import (
     ModelModeReport,
     build_model_groups,
     render_latency_breakdown,
+    render_resource_correlations,
     render_streaming,
     render_traffic_periods,
 )
@@ -47,7 +49,10 @@ class SweepReport(StrictModel):
 
 
 def _candidate_report(
-    directory: Path, candidate: CandidateRun, dataset: BenchmarkDataset
+    directory: Path,
+    candidate: CandidateRun,
+    dataset: BenchmarkDataset,
+    diagnostics: bool,
 ) -> SweepCandidateReport:
     run = directory / candidate.run_id
     records = []
@@ -68,7 +73,9 @@ def _candidate_report(
             )
 
     # Pending candidates and setup failures can have no child directory at all.
-    groups = build_model_groups(candidate.benchmark, records, samples)
+    groups = build_model_groups(
+        candidate.benchmark, records, samples, diagnostics=diagnostics
+    )
     for group in groups:
         if not group.total_trial_count:
             group.failure_rate = None
@@ -85,21 +92,25 @@ def _candidate_report(
     )
 
 
-def generate_stored_sweep_report(directory: Path) -> SweepReport:
+def generate_stored_sweep_report(
+    directory: Path, *, diagnostics: bool = True
+) -> SweepReport:
     """Rebuild each candidate in plan order, without relying on cached reports."""
     manifest = load_sweep_manifest(directory)
     return SweepReport(
         sweep_id=manifest.sweep_id,
         status=manifest.status,
         candidates=[
-            _candidate_report(directory, candidate, manifest.dataset_for(candidate))
+            _candidate_report(
+                directory, candidate, manifest.dataset_for(candidate), diagnostics
+            )
             for candidate in manifest.candidates
         ],
     )
 
 
-def write_sweep_report(directory: Path) -> SweepReport:
-    report = generate_stored_sweep_report(directory)
+def write_sweep_report(directory: Path, *, diagnostics: bool = True) -> SweepReport:
+    report = generate_stored_sweep_report(directory, diagnostics=diagnostics)
     atomic_write_text(directory / "report.json", report.model_dump_json(indent=2))
     return report
 
@@ -149,6 +160,8 @@ def render_sweep_report(report: SweepReport) -> str:
                     f"scheduled RPS={_value(group.realized_scheduled_requests_per_second)}"
                 )
             lines.extend(render_latency_breakdown(group))
+            lines.extend(render_resource_correlations(group))
+            lines.extend(render_diagnostics(group.diagnostics))
             if group.streaming is not None:
                 lines.extend(render_streaming(group.streaming))
             if group.traffic_periods is not None:

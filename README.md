@@ -396,12 +396,57 @@ equal weight. The existing prompt and output token rates remain total tokens
 divided by total duration in seconds, using only trials with a token count
 and positive duration.
 
+### Resource correlations
+
+With `resources.enabled: true`, benchmark and sweep reports include
+`resource_correlations` for each model and load phase. Each trial contributes
+at most one pair per metric. Themis averages samples in its UTC interval
+`[started_at, finished_at)` and pairs the mean with client latency, TTFT,
+prompt or output tokens/s, or scheduling delay. Failed trials can contribute
+only a recorded delay. The interval includes scoring; the delay precedes it.
+
+Pearson's **r** measures linear association, not causation. Coverage is the
+paired count divided by all recorded trials in that group. Fewer than two
+pairs or a constant series produce a null coefficient. Themis neither
+interpolates missing readings nor carries them across trials. Short trials
+may have no samples; concurrent trials can share the same readings.
+
+Each sweep candidate, execution segment and scheduled base/burst period
+type is analyzed separately. CPU utilization, system RAM used, Themis RSS,
+and each GPU's utilization and VRAM used describe the **benchmark host**.
+These are not measurements of the inference server or its process.
+
+### Performance diagnostics
+
+Reports evaluate the following descriptive rules by default, after measurement.
+Use `--no-diagnostics` with `run`, `resume` or `report` to skip evaluation and
+omit the diagnostics section for that invocation. This does not change
+measurements, resource collection, statistics or already completed child runs.
+Regenerate findings offline with `themis report <directory>`.
+
+| Symptom | Minimum evidence and threshold |
+| --- | --- |
+| Dominant latency | At least 5 successful Ollama requests with complete, consistent timings. One component's median share of request latency is ≥60%. Components are loading, prefill, decoding, unattributed backend time and client minus backend. TTFT and streaming duration overlap them and are excluded. |
+| Scheduling pressure | At least 5 scheduled submissions, including recorded failures, with median scheduling delay ≥50 ms. |
+| Irregular streaming | At least 3 completed streams contributing at least 20 inter-chunk gaps in total. Pooled nearest-rank p95 is ≥100 ms and ≥3 times the median. |
+| High utilization | At least 5 distinct sample timestamps within trial intervals, with median utilization ≥90% for benchmark-host CPU, individual GPU or individual VRAM used/total. System RAM and RSS lack capacity denominators. |
+| Sustained degradation | Three consecutive windows of 5 successful trials each, ordered by UTC start then sequence index. Both later median request latencies are ≥1.5 times the first. Windows start every 5 trials. A failure or tied starts across window boundaries invalidates that comparison. |
+
+Rules run separately by candidate, model, mode, load phase, execution segment
+and scheduled burst period and cycle. The first sustained change is reported.
+Checks distinguish `observed`, `not_observed`, `insufficient` and `incompatible`;
+an empty group has no checks. Evidence and limitations accompany findings.
+These thresholds are heuristics, not service objectives. Input mix, output
+length and chunk batching can affect observations. A dispatch constraint is
+only a hypothesis. Neither host utilization nor correlation identifies a cause.
+
 ## Result files
 
 ```text
 results/<run-id>/
 ├── manifest.json
 ├── trials.jsonl
+├── resources.jsonl  (when monitoring is enabled)
 ├── result.json
 └── report.json
 ```
@@ -409,7 +454,7 @@ results/<run-id>/
 - `manifest.json` records configuration, environment details, timestamps, and run state.
 - `trials.jsonl` stores each measured success or failure immediately.
 - `result.json` contains the complete successful run and its summaries.
-- `report.json` is regenerated from the manifest and trial records without Ollama.
+- `report.json` is regenerated offline from the manifest, trials and available resource samples.
 
 Completed trials remain available if a later trial fails or the run is interrupted.
 Only runs or sweeps marked `interrupted` can be resumed. A failed run is terminal.

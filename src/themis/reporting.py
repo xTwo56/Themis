@@ -8,6 +8,12 @@ from pydantic import Field, field_validator, model_validator
 
 from themis.arrivals import realized_scheduled_rate
 from themis.config import ArrivalDistribution, BenchmarkSpec, ScorerConfig, StrictModel
+from themis.correlation import SegmentCorrelations, correlate_phase
+from themis.diagnostics import (
+    SegmentDiagnostics,
+    evaluate_diagnostics,
+    render_diagnostics,
+)
 from themis.persistence import (
     RunManifest,
     atomic_write_text,
@@ -82,6 +88,9 @@ class ScoringStatistics(StrictModel):
 
 
 class ModelModeReport(StrictModel):
+    diagnostics: list[SegmentDiagnostics] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     latency_breakdown: LatencyBreakdown | None = None
     streaming: StreamingStatistics | None = None
     traffic_periods: TrafficStatistics | None = Field(
@@ -119,6 +128,7 @@ class ModelModeReport(StrictModel):
     scheduling_delay_ns: DistributionStatistics | None = None
     peak_in_flight_requests: int | None = Field(default=None, ge=1)
     resource_summary: ResourcePhaseSummary | None = None
+    resource_correlations: list[SegmentCorrelations] | None = None
 
     @model_validator(mode="after")
     def trial_counts_are_consistent(self) -> "ModelModeReport":
@@ -182,7 +192,7 @@ def _group_report(
     records: list[TrialRecord],
     offered_requests_per_second: float | None,
     arrival_distribution: ArrivalDistribution,
-    resource_summary: ResourcePhaseSummary | None,
+    phase_samples: list[ResourceSample] | None,
     scorer_config: ScorerConfig,
     max_output_tokens: int,
     backend_name: str,
@@ -335,7 +345,19 @@ def _group_report(
             if offered_requests_per_second is not None and records
             else None
         ),
-        resource_summary=resource_summary,
+        resource_summary=aggregate_resources(phase_samples)[0]
+        if phase_samples
+        else None,
+        resource_correlations=correlate_phase(
+            [
+                r
+                for r in records
+                if r.request_rate_per_second == offered_requests_per_second
+            ],
+            phase_samples,
+        )
+        if phase_samples is not None and records
+        else None,
     )
 
 
@@ -360,16 +382,17 @@ def build_model_groups(
     benchmark: BenchmarkSpec,
     records: list[TrialRecord],
     resource_samples: list[ResourceSample] | None = None,
+    *,
+    diagnostics: bool = True,
 ) -> list[ModelModeReport]:
     """Summarize one configuration, including phases with no records yet."""
-    resource_summaries = {
-        (
-            summary.model_name,
-            summary.client_concurrency,
-            summary.request_rate_per_second,
-        ): summary
-        for summary in aggregate_resources(resource_samples or [])
-    }
+    rate = benchmark.execution.resolved_request_rate_per_second
+    samples_by_phase: dict[tuple[str, int], list[ResourceSample]] = defaultdict(list)
+    for sample in resource_samples or []:
+        if sample.request_rate_per_second == rate:
+            samples_by_phase[sample.model_name, sample.client_concurrency].append(
+                sample
+            )
     grouped: dict[tuple[str, str, int], list[TrialRecord]] = defaultdict(list)
     configured_mode = benchmark.execution.mode
     levels = benchmark.execution.resolved_client_concurrency_levels
@@ -384,31 +407,35 @@ def build_model_groups(
             record
         )
 
-    return [
-        _group_report(
-            model_name,
-            execution_mode,
-            client_concurrency,
-            group_records,
-            benchmark.execution.resolved_request_rate_per_second,
-            benchmark.execution.arrival_distribution,
-            resource_summaries.get(
-                (
-                    model_name,
-                    client_concurrency,
-                    benchmark.execution.resolved_request_rate_per_second,
-                )
-            ),
-            benchmark.scorer,
-            benchmark.generation.max_output_tokens,
-            benchmark.backend.type,
+    reports = []
+    for (
+        model_name,
+        execution_mode,
+        client_concurrency,
+    ), group_records in grouped.items():
+        samples = samples_by_phase.get((model_name, client_concurrency), [])
+        # Samples have no mode tag: only the manifest's mode is compatible.
+        if execution_mode != configured_mode:
+            samples = []
+        reports.append(
+            _group_report(
+                model_name,
+                execution_mode,
+                client_concurrency,
+                group_records,
+                rate,
+                benchmark.execution.arrival_distribution,
+                samples if samples or benchmark.resources.enabled else None,
+                benchmark.scorer,
+                benchmark.generation.max_output_tokens,
+                benchmark.backend.type,
+            )
         )
-        for (
-            model_name,
-            execution_mode,
-            client_concurrency,
-        ), group_records in grouped.items()
-    ]
+        if diagnostics:
+            reports[-1].diagnostics = evaluate_diagnostics(
+                benchmark, group_records, samples
+            )
+    return reports
 
 
 def build_benchmark_report(
@@ -417,6 +444,7 @@ def build_benchmark_report(
     resource_samples: list[ResourceSample] | None = None,
     *,
     generated_at: datetime | None = None,
+    diagnostics: bool = True,
 ) -> BenchmarkReport:
     if manifest.traffic_periods is not None:
         validate_stored_trials(manifest, records, resource_samples or [])
@@ -426,7 +454,9 @@ def build_benchmark_report(
         run_status=manifest.status,
         benchmark_name=manifest.benchmark_spec.name,
         generated_at=generated_at or datetime.now(UTC),
-        groups=build_model_groups(manifest.benchmark_spec, records, resource_samples),
+        groups=build_model_groups(
+            manifest.benchmark_spec, records, resource_samples, diagnostics=diagnostics
+        ),
     )
 
 
@@ -434,6 +464,7 @@ def generate_stored_run_report(
     run_directory: Path,
     *,
     generated_at: datetime | None = None,
+    diagnostics: bool = True,
 ) -> BenchmarkReport:
     manifest = load_run_manifest(run_directory / "manifest.json")
     records = load_trial_records(run_directory / "trials.jsonl")
@@ -443,6 +474,7 @@ def generate_stored_run_report(
         records,
         resource_samples,
         generated_at=generated_at,
+        diagnostics=diagnostics,
     )
 
 
@@ -471,6 +503,34 @@ def _format_trial_rate(value: float | None) -> str:
     if value is None:
         return "n/a"
     return f"{value:.2f} trials/s"
+
+
+def render_resource_correlations(group: ModelModeReport) -> list[str]:
+    lines = []
+    for segment in group.resource_correlations or []:
+        period = f", {segment.traffic_period}" if segment.traffic_period else ""
+        lines.append(
+            f"    Pearson r ({segment.scope}, {segment.execution_segment_id}{period}): "
+            f"{segment.sampled_trial_count}/{segment.trial_count} trials sampled; "
+            "descriptive only, not causal (pairs, coverage)"
+        )
+        for metric in segment.metrics:
+            device = f"GPU {metric.device_id} " if metric.device_id is not None else ""
+            values = []
+            for label, estimate in (
+                ("latency", metric.client_duration_ns),
+                ("TTFT", metric.ttft_ns),
+                ("prompt tok/s", metric.prompt_tokens_per_second),
+                ("output tok/s", metric.output_tokens_per_second),
+                ("delay", metric.scheduling_delay_ns),
+            ):
+                r = estimate.coefficient
+                value = "n/a" if r is None else f"{r:.3f}"
+                values.append(
+                    f"{label}={value} ({estimate.paired_count}, {estimate.coverage:.0%})"
+                )
+            lines.append(f"      {device}{metric.resource}: " + ", ".join(values))
+    return lines
 
 
 def render_latency_breakdown(group: ModelModeReport) -> list[str]:
@@ -685,6 +745,8 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
             ]
         )
         lines.extend(render_latency_breakdown(group))
+        lines.extend(render_resource_correlations(group))
+        lines.extend(render_diagnostics(group.diagnostics))
         if group.streaming is not None:
             lines.extend(render_streaming(group.streaming))
         if group.traffic_periods is not None:
