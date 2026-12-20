@@ -330,6 +330,10 @@ def test_resume_preserves_burst_period_and_cycle_offline(
     )
     assert report.groups[0].traffic_periods.burst.total_trial_count == 1
     assert report.groups[0].traffic_periods.base.total_trial_count == 2
+    assert (
+        report.groups[0].latency_breakdown
+        == result.performance_summaries[0].latency_breakdown
+    )
 
 
 def test_burst_failure_and_ttft_by_scheduled_period(tmp_path: Path) -> None:
@@ -361,6 +365,8 @@ def test_burst_failure_and_ttft_by_scheduled_period(tmp_path: Path) -> None:
     records[0].measurement.ttft_ns = 17
     group = build_benchmark_report(store.manifest, records).groups[0]
     assert group.failure_rate == 0.5
+    assert group.latency_breakdown.scheduling_delay_ns.sample_count == 2
+    assert group.latency_breakdown.scheduled_to_completion_ns.sample_count == 1
     assert group.traffic_periods.base.ttft_ns.median == 17
     assert group.traffic_periods.base.failure_rate == 0
     burst = group.traffic_periods.burst
@@ -686,10 +692,13 @@ def test_interrupted_gamma_run_replays_persisted_schedule(
         )
 
 
-def test_rate_fields_survive_durable_and_report_round_trips(tmp_path: Path) -> None:
+def test_rate_fields_survive_durable_and_report_round_trips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     benchmark = make_benchmark()
     cases = make_cases()
     clock = FakeClock()
+    monkeypatch.setattr(runner.time, "perf_counter_ns", clock)
     records: list[TrialRecord] = []
     walls: dict[tuple[str, int], int] = {}
     peaks: dict[tuple[str, int], int] = {}
@@ -743,6 +752,13 @@ def test_rate_fields_survive_durable_and_report_round_trips(tmp_path: Path) -> N
     assert loaded_report.groups[0].offered_requests_per_second == 2
     assert loaded_report.groups[0].scheduling_delay_ns is not None
     assert loaded_report.groups[0].scheduling_delay_ns.sample_count == 3
+    latency = loaded_report.groups[0].latency_breakdown
+    assert latency == loaded_result.performance_summaries[0].latency_breakdown
+    assert latency.scheduling_delay_ns.median == 500_000_000
+    assert latency.request_latency_ns.median == 1_000_000_000
+    assert latency.scheduled_to_completion_ns.median == 1_500_000_000
+    assert latency.scheduled_to_completion_ns.p95 == 2_000_000_000
+    assert latency.client_minus_backend_ns.median == 999_999_980
     assert loaded_report.groups[0].peak_in_flight_requests == 1
     legacy = RunManifest.model_validate_json(
         manifest.model_dump_json(exclude={"arrival_offsets_ns"})

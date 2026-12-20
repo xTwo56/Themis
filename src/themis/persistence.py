@@ -658,6 +658,7 @@ def _peak_in_flight_by_phase(
 def _resumed_performance_summaries(
     measurements: list[ModelMeasurement],
     records: list[TrialRecord],
+    backend_name: str,
 ) -> list[ModelPerformanceSummary]:
     walls = _segmented_wall_durations(records)
     record_groups: dict[tuple[str, int], list[TrialRecord]] = {}
@@ -666,7 +667,11 @@ def _resumed_performance_summaries(
             (record.model_name, record.client_concurrency or 1), []
         ).append(record)
     summaries = aggregate_performance(
-        measurements, walls, _peak_in_flight_by_phase(records), record_groups
+        measurements,
+        walls,
+        _peak_in_flight_by_phase(records),
+        record_groups,
+        backend_name=backend_name,
     )
     return [
         summary.model_copy(
@@ -762,7 +767,7 @@ def resume_persisted_benchmark(
                 measurements=measurements,
                 quality_summaries=aggregate_quality(measurements),
                 performance_summaries=_resumed_performance_summaries(
-                    measurements, all_records
+                    measurements, all_records, expected_backend
                 ),
                 resource_summaries=aggregate_resources(all_resources),
             )
@@ -846,7 +851,10 @@ def run_resolved_benchmark(
             measurements=measurements,
             quality_summaries=aggregate_quality(measurements),
             performance_summaries=aggregate_performance(
-                measurements, model_wall_durations_ns, model_peak_in_flight
+                measurements,
+                model_wall_durations_ns,
+                model_peak_in_flight,
+                backend_name=benchmark.backend.type,
             ),
             resource_summaries=aggregate_resources(resource_samples),
         )

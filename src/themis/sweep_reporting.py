@@ -15,6 +15,7 @@ from themis.persistence import (
 from themis.reporting import (
     ModelModeReport,
     build_model_groups,
+    render_latency_breakdown,
     render_streaming,
     render_traffic_periods,
 )
@@ -123,7 +124,6 @@ def render_sweep_report(report: SweepReport) -> str:
             f"output budget={candidate.max_output_tokens or 'n/a'} tokens"
         )
         for group in candidate.groups:
-            latency = group.client_duration_ns
             ttft = group.ttft_ns
             score = group.scoring.mean_score if group.scoring else None
             lines.append(
@@ -136,7 +136,6 @@ def render_sweep_report(report: SweepReport) -> str:
             lines.append(
                 f"    score={_value(score)}, "
                 f"pass rate={_value(group.classification.accuracy, '.1%')}, "
-                f"latency median/p95 (ms)={_timings(latency)}, "
                 f"TTFT median/p95 (ms)={_timings(ttft)}"
             )
             lines.append(
@@ -147,9 +146,9 @@ def render_sweep_report(report: SweepReport) -> str:
             if group.arrival_distribution is not None:
                 lines.append(
                     f"    {group.arrival_distribution} arrivals, "
-                    f"scheduled RPS={_value(group.realized_scheduled_requests_per_second)}, "
-                    f"scheduling delay median/p95 (ms)={_timings(group.scheduling_delay_ns)}"
+                    f"scheduled RPS={_value(group.realized_scheduled_requests_per_second)}"
                 )
+            lines.extend(render_latency_breakdown(group))
             if group.streaming is not None:
                 lines.extend(render_streaming(group.streaming))
             if group.traffic_periods is not None:

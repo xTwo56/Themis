@@ -200,6 +200,10 @@ def test_stream_offsets_and_token_estimate_use_different_units() -> None:
     assert timing.inter_chunk_latencies_ns == [15, 65]
     assert timing.streaming_duration_ns == 80
     assert timing.estimated_tpot_ns == 20
+    # TTFT and the content span are not additional backend phases.
+    latency = aggregate_performance([measurement])[0].latency_breakdown
+    assert latency.backend_unattributed_ns.median == 200 - 20 - 30 - 40
+    assert latency.client_minus_backend_ns.median == 300 - 200
     assert (
         ModelMeasurement.model_validate_json(measurement.model_dump_json())
         == measurement

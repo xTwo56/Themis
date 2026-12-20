@@ -283,6 +283,33 @@ class DistributionStatistics(MetricStatistics):
     p95: float
 
 
+class LatencyMetric(StrictModel):
+    sample_count: int = Field(ge=1)
+    median: float = Field(ge=0)
+    p95: float = Field(ge=0)
+
+
+class TimingInconsistency(StrictModel):
+    sequence_index: int = Field(ge=1)
+    relationship: Literal[
+        "components_exceed_backend", "backend_exceeds_request", "ttft_exceeds_request"
+    ]
+    difference_ns: int = Field(lt=0)
+
+
+class LatencyBreakdown(StrictModel):
+    scheduling_delay_ns: LatencyMetric | None
+    request_latency_ns: LatencyMetric | None
+    scheduled_to_completion_ns: LatencyMetric | None
+    backend_total_ns: LatencyMetric | None
+    backend_load_ns: LatencyMetric | None
+    backend_prefill_ns: LatencyMetric | None
+    backend_decoding_ns: LatencyMetric | None
+    backend_unattributed_ns: LatencyMetric | None
+    client_minus_backend_ns: LatencyMetric | None
+    inconsistencies: list[TimingInconsistency]
+
+
 class StreamingStatistics(StrictModel):
     chunk_count: DistributionStatistics
     streaming_duration_ns: DistributionStatistics | None
@@ -306,6 +333,7 @@ class TrafficStatistics(StrictModel):
 
 # efficiency
 class ModelPerformanceSummary(StrictModel):
+    latency_breakdown: LatencyBreakdown | None = None
     streaming: StreamingStatistics | None = None
     traffic_periods: TrafficStatistics | None = Field(
         default=None, exclude_if=lambda v: v is None
@@ -1114,6 +1142,84 @@ def trial_statistics(
     return counts, distributions
 
 
+def latency_breakdown(
+    measurements: list[ModelMeasurement],
+    distributions: dict[str, DistributionStatistics | None],
+    backend_name: str,
+) -> LatencyBreakdown:
+    """Derive paired differences before aggregation, never from percentiles."""
+    scheduled: list[int] = []
+    residuals: list[int] = []
+    differences: list[int] = []
+    issues: list[TimingInconsistency] = []
+    for item in measurements:
+        request = item.client_duration_ns
+        if item.scheduling_delay_ns is not None:
+            # Delay ends at submission. Worker handoff time is not recorded.
+            scheduled.append(item.scheduling_delay_ns + request)
+        if item.ttft_ns is not None and item.ttft_ns > request:
+            issues.append(
+                TimingInconsistency(
+                    sequence_index=item.sequence_index,
+                    relationship="ttft_exceeds_request",
+                    difference_ns=request - item.ttft_ns,
+                )
+            )
+
+        total = item.ollama_duration_ns
+        if backend_name != "ollama" or total is None:
+            continue
+        if total > request:
+            issues.append(
+                TimingInconsistency(
+                    sequence_index=item.sequence_index,
+                    relationship="backend_exceeds_request",
+                    difference_ns=request - total,
+                )
+            )
+        else:
+            differences.append(request - total)
+
+        # Only Ollama's distinct load, prompt evaluation and generation phases
+        # are additive. Client TTFT and stream spans overlap these phases.
+        phases = (
+            item.load_duration_ns,
+            item.prompt_duration_ns,
+            item.output_duration_ns,
+        )
+        remainder = total - sum(value for value in phases if value is not None)
+        if remainder < 0:
+            issues.append(
+                TimingInconsistency(
+                    sequence_index=item.sequence_index,
+                    relationship="components_exceed_backend",
+                    difference_ns=remainder,
+                )
+            )
+        elif None not in phases:
+            residuals.append(remainder)
+
+    def metric(stats: DistributionStatistics | None) -> LatencyMetric | None:
+        if stats is None:
+            return None
+        return LatencyMetric(
+            sample_count=stats.sample_count, median=stats.median, p95=stats.p95
+        )
+
+    return LatencyBreakdown(
+        scheduling_delay_ns=metric(distributions["scheduling_delay_ns"]),
+        request_latency_ns=metric(distributions["client_duration_ns"]),
+        scheduled_to_completion_ns=metric(describe_trials(scheduled)),
+        backend_total_ns=metric(distributions["ollama_duration_ns"]),
+        backend_load_ns=metric(distributions["load_duration_ns"]),
+        backend_prefill_ns=metric(distributions["prompt_duration_ns"]),
+        backend_decoding_ns=metric(distributions["output_duration_ns"]),
+        backend_unattributed_ns=metric(describe_trials(residuals)),
+        client_minus_backend_ns=metric(describe_trials(differences)),
+        inconsistencies=issues,
+    )
+
+
 def streaming_statistics(
     measurements: list[ModelMeasurement],
 ) -> StreamingStatistics | None:
@@ -1173,6 +1279,8 @@ def aggregate_performance(
     model_wall_durations_ns: dict[tuple[str, int], int] | dict[str, int] | None = None,
     model_peak_in_flight: dict[tuple[str, int], int] | None = None,
     records_by_phase: dict[tuple[str, int], list[TrialRecord]] | None = None,
+    *,
+    backend_name: str = "ollama",
 ) -> list[ModelPerformanceSummary]:
     if not measurements:
         return []
@@ -1218,6 +1326,9 @@ def aggregate_performance(
         counts, distributions = trial_statistics(model_measurements, phase_records)
         summaries.append(
             ModelPerformanceSummary(
+                latency_breakdown=latency_breakdown(
+                    model_measurements, distributions, backend_name
+                ),
                 streaming=streaming_statistics(model_measurements),
                 traffic_periods=traffic_statistics(phase_records or model_measurements)
                 if model_measurements[0].traffic_period is not None
@@ -1276,7 +1387,10 @@ def run_benchmark(
         measurements=measurements,
         quality_summaries=aggregate_quality(measurements),
         performance_summaries=aggregate_performance(
-            measurements, model_wall_durations_ns, model_peak_in_flight
+            measurements,
+            model_wall_durations_ns,
+            model_peak_in_flight,
+            backend_name=benchmark.backend.type,
         ),
         resource_summaries=aggregate_resources(resource_samples),
     )

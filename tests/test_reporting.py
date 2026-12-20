@@ -11,8 +11,14 @@ from themis.reporting import (
     BenchmarkReport,
     export_benchmark_report,
     generate_stored_run_report,
+    render_benchmark_report,
 )
-from themis.runner import ErrorInformation, ModelMeasurement, TrialRecord
+from themis.runner import (
+    ErrorInformation,
+    ModelMeasurement,
+    TrialRecord,
+    aggregate_performance,
+)
 from themis.scoring import ScorerIdentity
 
 
@@ -228,6 +234,104 @@ def test_report_calculates_statistics_weighted_throughput_and_failures(
     assert model_b.below_budget_sequence_indices == [1]
     assert model_b.observation_counts["ttft_ns"].missing_count == 1
     assert model_b.observation_counts["output_tokens_per_second"].valid_count == 0
+
+
+def test_latency_uses_paired_trials_and_preserves_inconsistencies(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    measurements = []
+    # Request, backend total, load, prefill, decoding. The second pair
+    # has an exact zero residual. The third lacks a component.
+    timings = [
+        (110, 100, 20, 10, 40),
+        (150, 50, 0, 10, 40),
+        (200, 170, None, 20, 80),
+        (90, 100, 20, 60, 35),
+    ]
+    for index, (request, total, load, prefill, decode) in enumerate(timings, 1):
+        measurement = ModelMeasurement(
+            model_name="model-a",
+            case_id="case-one",
+            repetition=1,
+            sequence_index=index,
+            response_text="yes",
+            raw_response={},
+            is_correct=True,
+            client_duration_ns=request,
+            ollama_duration_ns=total,
+            load_duration_ns=load,
+            prompt_duration_ns=prefill,
+            output_duration_ns=decode,
+        )
+        measurements.append(measurement)
+        store.append_trial(
+            TrialRecord(
+                schema_version="1.0",
+                model_name="model-a",
+                case_id="case-one",
+                repetition=1,
+                sequence_index=index,
+                status="succeeded",
+                execution_mode="cold",
+                started_at=store.manifest.started_at,
+                finished_at=store.manifest.started_at,
+                measurement=measurement,
+            )
+        )
+
+    report = generate_stored_run_report(store.run_directory)
+    stats = report.groups[0].latency_breakdown
+    assert stats == aggregate_performance(measurements)[0].latency_breakdown
+    assert stats.scheduling_delay_ns is stats.scheduled_to_completion_ns is None
+    assert stats.request_latency_ns.sample_count == 4
+    assert stats.backend_total_ns.median == 100
+    assert stats.backend_load_ns.sample_count == 3
+    assert stats.backend_prefill_ns.median == 15
+    assert stats.backend_decoding_ns.p95 == 80
+    assert stats.backend_unattributed_ns.model_dump() == {
+        "sample_count": 2,
+        "median": 15,
+        "p95": 30,
+    }
+    assert stats.client_minus_backend_ns.model_dump() == {
+        "sample_count": 3,
+        "median": 30,
+        "p95": 100,
+    }
+    assert [
+        (i.sequence_index, i.relationship, i.difference_ns)
+        for i in stats.inconsistencies
+    ] == [(4, "backend_exceeds_request", -10), (4, "components_exceed_backend", -15)]
+    assert report.groups[1].latency_breakdown.request_latency_ns is None
+    assert "inconsistent timing relationships: 2" in render_benchmark_report(report)
+    assert BenchmarkReport.model_validate_json(report.model_dump_json()) == report
+
+
+def test_invalid_differences_are_null_not_zero(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    measurement = make_measurement(
+        "model-a",
+        client_duration_ns=10,  # The fixture sets the backend total to 100.
+        ttft_ns=11,
+        prompt_token_count=1,
+        prompt_duration_ns=50,
+        output_token_count=2,
+        output_duration_ns=60,
+        is_correct=True,
+    )
+    store.append_trial(make_record("model-a", measurement=measurement))
+    report = generate_stored_run_report(store.run_directory)
+    restored = BenchmarkReport.model_validate_json(report.model_dump_json())
+    stats = restored.groups[0].latency_breakdown
+    assert stats.backend_unattributed_ns is None
+    assert stats.client_minus_backend_ns is None
+    assert {i.relationship: i.difference_ns for i in stats.inconsistencies} == {
+        "ttft_exceeds_request": -1,
+        "backend_exceeds_request": -90,
+        "components_exceed_backend": -11,
+    }
+    assert restored.groups[0].ttft_ns.median == 11
 
 
 def test_report_calculates_numeric_pass_rate_and_parsed_error_statistics(

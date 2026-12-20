@@ -333,6 +333,35 @@ scheduling delay. `observation_counts` lists valid and missing counts by metric.
 Missing values are excluded; zero is valid. Failed trials lack inference
 measurements but can still contribute a recorded scheduling delay.
 
+### Latency breakdown
+
+Results and reports include `latency_breakdown` per model and load phase.
+Each component gives a median, nearest-rank p95 and valid sample count.
+Themis computes differences **within each trial**, then aggregates them.
+JSON durations are nanoseconds; console durations are milliseconds.
+
+- Scheduling delay ends at submission. Request latency covers the backend
+  call through the complete response. For scheduled traffic, their sum
+  reconstructs scheduled arrival to completion, excluding the unmeasured
+  handoff from submission to request start. Closed-loop runs have neither
+  a scheduling delay nor a scheduled arrival.
+- Ollama reports total, loading, prompt evaluation (prefill) and generation
+  (decoding) durations. Themis treats these three phases as distinct for
+  the same generation request. The unattributed duration is total minus
+  all three phases, only when all are present and fit within the total.
+  Durations alone cannot independently verify phase boundaries. The
+  OpenAI-compatible adapter does not report these durations.
+- Client minus backend is request latency minus backend total. Neither
+  difference identifies network time or server queueing. TTFT and streaming
+  duration overlap the request and are never added as phases.
+
+Negative differences are excluded from the affected summary, not rounded
+to zero. `inconsistencies` records the trial sequence index, relationship
+and signed difference, including TTFT longer than the request. A component
+with no valid samples is `null`.
+
+### Streaming metrics
+
 Successful streaming trials store `stream_timing` once per trial. Arrival
 offsets are monotonic nanoseconds from request start, observed when the
 adapter yields non-empty text. Whitespace counts; empty, metadata-only and
@@ -350,6 +379,8 @@ Incomplete streams contribute failures, not partial timing samples.
   covering the full response and at least as many reported tokens as timed
   chunks. Otherwise it is null. Chunks can batch tokens, so this is not a
   measurement of individual token arrivals.
+
+### Statistical definitions
 
 For n valid values, the arithmetic mean is Σx/n, sample variance is
 Σ(x − mean)²/(n − 1), and sample standard deviation is its square root.

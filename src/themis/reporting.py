@@ -19,12 +19,14 @@ from themis.persistence import (
 from themis.resources import ResourcePhaseSummary, ResourceSample, aggregate_resources
 from themis.runner import (
     DistributionStatistics,
+    LatencyBreakdown,
     ModelMeasurement,
     ObservationCounts,
     StreamingStatistics,
     TrafficStatistics,
     TrialRecord,
     describe_trials,
+    latency_breakdown,
     streaming_statistics,
     traffic_statistics,
     trial_statistics,
@@ -80,6 +82,7 @@ class ScoringStatistics(StrictModel):
 
 
 class ModelModeReport(StrictModel):
+    latency_breakdown: LatencyBreakdown | None = None
     streaming: StreamingStatistics | None = None
     traffic_periods: TrafficStatistics | None = Field(
         default=None, exclude_if=lambda v: v is None
@@ -182,6 +185,7 @@ def _group_report(
     resource_summary: ResourcePhaseSummary | None,
     scorer_config: ScorerConfig,
     max_output_tokens: int,
+    backend_name: str,
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
     measurements = [
@@ -245,6 +249,7 @@ def _group_report(
         )
         distributions[name] = stats
     return ModelModeReport(
+        latency_breakdown=latency_breakdown(measurements, distributions, backend_name),
         streaming=streaming_statistics(measurements),
         traffic_periods=traffic_statistics(records)
         if arrival_distribution == "bursty"
@@ -396,6 +401,7 @@ def build_model_groups(
             ),
             benchmark.scorer,
             benchmark.generation.max_output_tokens,
+            benchmark.backend.type,
         )
         for (
             model_name,
@@ -467,6 +473,37 @@ def _format_trial_rate(value: float | None) -> str:
     return f"{value:.2f} trials/s"
 
 
+def render_latency_breakdown(group: ModelModeReport) -> list[str]:
+    stats = group.latency_breakdown
+    # Older exports lack the paired differences but retain the raw distributions.
+    lines = ["    latency breakdown: median / p95 (valid samples)"]
+    for label, metric in (
+        ("scheduling delay", group.scheduling_delay_ns),
+        ("request latency", group.client_duration_ns),
+        (
+            "scheduled to completion (reconstructed)",
+            stats.scheduled_to_completion_ns if stats else None,
+        ),
+        ("backend total", group.ollama_duration_ns),
+        ("backend loading", group.load_duration_ns),
+        ("backend prefill", group.prompt_duration_ns),
+        ("backend decoding", group.output_duration_ns),
+        ("backend unattributed", stats.backend_unattributed_ns if stats else None),
+        ("client minus backend", stats.client_minus_backend_ns if stats else None),
+    ):
+        value = (
+            f"{_format_duration(metric.median)} / {_format_duration(metric.p95)} ({metric.sample_count})"
+            if metric
+            else "n/a (0)"
+        )
+        lines.append(f"      {label}: {value}")
+    if stats and stats.inconsistencies:
+        lines.append(
+            f"      inconsistent timing relationships: {len(stats.inconsistencies)} (see report.json)"
+        )
+    return lines
+
+
 def render_streaming(stats: StreamingStatistics) -> list[str]:
     duration = stats.streaming_duration_ns
     gaps = stats.inter_chunk_latency_ns
@@ -531,10 +568,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
             if group.classification.accuracy is None
             else f"{group.classification.accuracy:.1%}"
         )
-        client = group.client_duration_ns
-        ollama = group.ollama_duration_ns
         ttft = group.ttft_ns
-        scheduling_delay = group.scheduling_delay_ns
         resources = group.resource_summary
         scoring = group.scoring
         schedule = (
@@ -607,16 +641,6 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     )
                 ),
                 (
-                    "  client latency: "
-                    f"median {_format_duration(client.median if client else None)}, "
-                    f"p95 {_format_duration(client.p95 if client else None)}"
-                ),
-                (
-                    "  Ollama duration: "
-                    f"median {_format_duration(ollama.median if ollama else None)}, "
-                    f"p95 {_format_duration(ollama.p95 if ollama else None)}"
-                ),
-                (
                     "  TTFT: "
                     f"median {_format_duration(ttft.median if ttft else None)}, "
                     f"p95 {_format_duration(ttft.p95 if ttft else None)}"
@@ -633,13 +657,6 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                     f"{schedule}achieved "
                     f"{_format_trial_rate(group.achieved_requests_per_second)}, "
                     f"peak in-flight {group.peak_in_flight_requests or 'n/a'}"
-                ),
-                (
-                    "  scheduling delay: "
-                    "median "
-                    f"{_format_duration(scheduling_delay.median if scheduling_delay else None)}, "
-                    "p95 "
-                    f"{_format_duration(scheduling_delay.p95 if scheduling_delay else None)}"
                 ),
                 (
                     "  weighted throughput: "
@@ -667,6 +684,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                 ),
             ]
         )
+        lines.extend(render_latency_breakdown(group))
         if group.streaming is not None:
             lines.extend(render_streaming(group.streaming))
         if group.traffic_periods is not None:

@@ -349,4 +349,10 @@ def test_resumed_sweep_rebuilds_streaming_metrics_from_trial_offsets(
     assert stats.inter_chunk_latency_ns.sample_count == 2
     assert stats.inter_chunk_latency_ns.median == 30
     assert stats.estimated_tpot_ns is None  # No usage event.
+    latency = candidate.groups[0].latency_breakdown
+    assert latency == result.performance_summaries[0].latency_breakdown
+    assert latency.request_latency_ns.sample_count == 2
+    assert latency.backend_total_ns is latency.backend_unattributed_ns is None
+    assert latency.client_minus_backend_ns is None
+    assert "backend prefill: n/a (0)" in render_sweep_report(report)
     assert "inter-chunk latency (2 gaps)" in render_sweep_report(report)
