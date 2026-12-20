@@ -393,6 +393,40 @@ def read_sweep_report(directory: Path) -> SweepReport:
     return SweepReport.model_validate_json((directory / "report.json").read_bytes())
 
 
+def test_bursty_sweep_preserves_periods_in_offline_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = write_sweep(tmp_path)
+    base = tmp_path / "benchmark.yaml"
+    config = yaml.safe_load(base.read_text())
+    config["execution"].update(
+        arrival_distribution="bursty",
+        arrival_seed=0,
+        burst={
+            "base_rate_per_second": 1_000_000,
+            "burst_rate_per_second": 4_000_000,
+            "base_duration_seconds": 0.000001,
+            "burst_duration_seconds": 0.0000005,
+        },
+    )
+    base.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: StubClient())
+    assert cli.main(["run", str(path), "--output", str(tmp_path)]) == 0
+    directory = Path(capsys.readouterr().out.strip())
+    report = read_sweep_report(directory)
+    for candidate in report.candidates:
+        group = candidate.groups[0]
+        assert group.offered_requests_per_second == 2_000_000
+        assert group.traffic_periods.base.total_trial_count == 1
+        assert group.traffic_periods.burst.total_trial_count == 1
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("backend opened")
+    )
+    assert cli.main(["report", str(directory)]) == 0
+    assert "burst: 1 trials" in capsys.readouterr().out
+    assert read_sweep_report(directory) == report
+
+
 def test_sweep_cli_sequential_lifecycle_and_independent_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

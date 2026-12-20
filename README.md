@@ -253,7 +253,7 @@ Warm-ups, lifecycle requests, scoring, persistence, and aggregation are excluded
 
 ### Request arrivals
 
-Without `request_rate_per_second`, requests run closed-loop as capacity
+Without a scalar request rate or burst schedule, requests run closed-loop as capacity
 becomes available. To schedule a finite warm workload at a mean rate:
 
 ```yaml
@@ -273,6 +273,36 @@ For rate λ, `deterministic` (default) spaces requests 1/λ seconds apart.
 finite shape k and uses scale 1/(λk). Omit `gamma_shape` for other modes.
 Random schedules use a local integer seed (default 0). Rate scheduling
 cannot be combined with cold mode or `client_concurrency_levels`.
+
+For alternating Poisson traffic, use `bursty`. Do not set or sweep
+`request_rate_per_second` alongside it:
+
+```yaml
+execution:
+  mode: warm
+  warmup_runs: 1
+  repetitions: 10
+  client_concurrency: 4
+  arrival_distribution: bursty
+  arrival_seed: 42
+  burst:
+    base_rate_per_second: 2
+    burst_rate_per_second: 12
+    base_duration_seconds: 4
+    burst_duration_seconds: 1
+```
+
+Rates and durations must be positive and finite, with burst rate above base
+rate. Durations are rounded to nanoseconds (minimum 1 ns). Each cycle starts
+with base traffic, then switches to burst traffic. A deadline exactly on a
+boundary belongs to the new period. Gaps can cross multiple cycles. The
+offered rate is the duration-weighted mean, here (2 × 4 + 12 × 1) / 5 = 4 RPS.
+The workload still ends after the planned trial count.
+
+Bursty runs save each original deadline, period, and zero-based cycle index.
+Delays and resume do not change these labels. Reports retain overall throughput
+and group latency, TTFT, scheduling delay, and failure rate by scheduled
+period across cycles. An unobserved period is `null` (`n/a` in the CLI).
 
 The first request starts immediately. Themis stores the finite schedule in
 `manifest.json` as `arrival_offsets_ns` and replays it for each model.

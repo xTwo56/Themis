@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from itertools import pairwise
 from math import isfinite
 from random import Random
-from typing import Protocol
+from typing import Literal, Protocol
 
-from themis.config import ExecutionConfig
+from pydantic import Field
+
+from themis.config import BurstConfig, ExecutionConfig, StrictModel
 
 
 class ArrivalSchedule(Protocol):
@@ -51,13 +53,60 @@ class GammaSchedule:
         return _sample_offsets(count, lambda: rng.gammavariate(self.shape, scale))
 
 
+class TrafficPeriod(StrictModel):
+    period: Literal["base", "burst"]
+    cycle_index: int = Field(ge=0)
+    original_offset_ns: int = Field(ge=0)
+
+
+def traffic_period(burst: BurstConfig, offset_ns: int) -> TrafficPeriod:
+    """Classify the original deadline, never the rebased or delayed submission."""
+    base_ns = round(burst.base_duration_seconds * 1e9)
+    cycle, within = divmod(offset_ns, burst.cycle_ns)
+    return TrafficPeriod(
+        period="base" if within < base_ns else "burst",
+        cycle_index=cycle,
+        original_offset_ns=offset_ns,
+    )
+
+
+@dataclass(frozen=True)
+class BurstySchedule:
+    seed: int
+    burst: BurstConfig
+
+    def offsets_ns(self, rate: float, count: int) -> list[int]:
+        # Invert cumulative intensity for a unit-rate Poisson process. Whole
+        # cycles can be skipped in O(1), even when no requests land in them.
+        rng = Random(self.seed)
+        config = self.burst
+        base_mass = config.base_rate_per_second * config.base_duration_seconds
+        mass = 0.0
+        offsets = []
+        for index in range(count):
+            if index:
+                mass += rng.expovariate(1.0)
+            cycle, residual = divmod(mass, config.cycle_intensity)
+            if residual < base_mass:
+                within = residual / config.base_rate_per_second
+            else:
+                within = (
+                    config.base_duration_seconds
+                    + (residual - base_mass) / config.burst_rate_per_second
+                )
+            offsets.append(int(cycle) * config.cycle_ns + round(within * 1e9))
+        return offsets
+
+
 def plan_arrivals(execution: ExecutionConfig, count: int) -> list[int] | None:
     """One schedule is replayed for each model's measured phase."""
-    rate = execution.request_rate_per_second
+    rate = execution.resolved_request_rate_per_second
     if rate is None:
         return None
     strategy: ArrivalSchedule
-    if execution.arrival_distribution == "gamma":
+    if execution.burst is not None:
+        strategy = BurstySchedule(execution.arrival_seed, execution.burst)
+    elif execution.arrival_distribution == "gamma":
         if execution.gamma_shape is None:
             raise ValueError("gamma arrivals require gamma_shape")
         strategy = GammaSchedule(execution.arrival_seed, execution.gamma_shape)
@@ -78,7 +127,7 @@ def validate_schedule(
         if execution.arrival_distribution != "deterministic":
             raise ValueError("missing arrival schedule")
         return
-    if execution.request_rate_per_second is None:
+    if execution.resolved_request_rate_per_second is None:
         raise ValueError("closed-loop execution cannot have an arrival schedule")
     if len(offsets) != count:
         raise ValueError("arrival schedule length does not match phase trial count")

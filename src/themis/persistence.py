@@ -12,7 +12,12 @@ from typing import Literal, Self
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
-from themis.arrivals import plan_arrivals, validate_schedule
+from themis.arrivals import (
+    TrafficPeriod,
+    plan_arrivals,
+    traffic_period,
+    validate_schedule,
+)
 from themis.backend import InferenceBackend
 from themis.config import (
     BenchmarkCase,
@@ -55,6 +60,9 @@ class RunManifest(StrictModel):
     arrival_offsets_ns: list[int] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    traffic_periods: list[TrafficPeriod] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @field_validator("started_at", "finished_at")
     @classmethod
@@ -73,6 +81,10 @@ class RunManifest(StrictModel):
             len(self.dataset.root) * execution.repetitions,
             self.arrival_offsets_ns,
         )
+        if self.traffic_periods != _traffic_periods(
+            self.benchmark_spec, self.arrival_offsets_ns
+        ):
+            raise ValueError("traffic periods do not match the stored arrival schedule")
         if self.finished_at is not None and self.finished_at < self.started_at:
             raise ValueError("manifest finish timestamp cannot precede start timestamp")
         if self.status == "running":
@@ -105,6 +117,15 @@ class RunManifest(StrictModel):
         elif self.status != "running" and running_segments:
             raise ValueError("only a running manifest may have a running segment")
         return self
+
+
+def _traffic_periods(
+    benchmark: BenchmarkSpec, offsets: list[int] | None
+) -> list[TrafficPeriod] | None:
+    burst = benchmark.execution.burst
+    if burst is None or offsets is None:
+        return None
+    return [traffic_period(burst, offset) for offset in offsets]
 
 
 class ExecutionSegment(StrictModel):
@@ -235,6 +256,7 @@ class RunPersistence:
             benchmark_spec=benchmark,
             dataset=dataset,
             arrival_offsets_ns=offsets,
+            traffic_periods=_traffic_periods(benchmark, offsets),
             python_version=platform.python_version(),
             operating_system=platform.system(),
             platform_information=platform.platform(),
@@ -466,7 +488,7 @@ def reconstruct_trial_plan(manifest: RunManifest) -> dict[int, TrialPlanIdentity
                         case.id,
                         repetition,
                         concurrency,
-                        benchmark.execution.request_rate_per_second,
+                        benchmark.execution.resolved_request_rate_per_second,
                         benchmark.execution.mode,
                     )
                     sequence += 1
@@ -538,6 +560,14 @@ def validate_stored_trials(
             )
         if record.execution_segment_id not in known_segments:
             raise ValueError("trial references an unknown execution segment")
+        periods = manifest.traffic_periods
+        expected_period = (
+            periods[(record.sequence_index - 1) % len(periods)] if periods else None
+        )
+        if record.traffic_period != expected_period:
+            raise ValueError(
+                "trial traffic period conflicts with the stored arrival schedule"
+            )
         if offsets is not None and record.scheduled_offset_ns is not None:
             # A segment translates the phase schedule by a single constant even
             # when records were flushed in a different order from submission.

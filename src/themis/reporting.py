@@ -14,14 +14,17 @@ from themis.persistence import (
     load_resource_samples,
     load_run_manifest,
     load_trial_records,
+    validate_stored_trials,
 )
 from themis.resources import ResourcePhaseSummary, ResourceSample, aggregate_resources
 from themis.runner import (
     DistributionStatistics,
     ModelMeasurement,
     ObservationCounts,
+    TrafficStatistics,
     TrialRecord,
     describe_trials,
+    traffic_statistics,
     trial_statistics,
 )
 from themis.scoring import ScorerIdentity
@@ -75,6 +78,9 @@ class ScoringStatistics(StrictModel):
 
 
 class ModelModeReport(StrictModel):
+    traffic_periods: TrafficStatistics | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     observation_counts: dict[str, ObservationCounts] = Field(default_factory=dict)
     prompt_tokens_per_second_distribution: DistributionStatistics | None = None
     output_tokens_per_second_distribution: DistributionStatistics | None = None
@@ -236,6 +242,9 @@ def _group_report(
         )
         distributions[name] = stats
     return ModelModeReport(
+        traffic_periods=traffic_statistics(records)
+        if arrival_distribution == "bursty"
+        else None,
         below_budget_sequence_indices=below_budget
         if distributions["output_token_count"]
         else None,
@@ -372,13 +381,13 @@ def build_model_groups(
             execution_mode,
             client_concurrency,
             group_records,
-            benchmark.execution.request_rate_per_second,
+            benchmark.execution.resolved_request_rate_per_second,
             benchmark.execution.arrival_distribution,
             resource_summaries.get(
                 (
                     model_name,
                     client_concurrency,
-                    benchmark.execution.request_rate_per_second,
+                    benchmark.execution.resolved_request_rate_per_second,
                 )
             ),
             benchmark.scorer,
@@ -399,6 +408,8 @@ def build_benchmark_report(
     *,
     generated_at: datetime | None = None,
 ) -> BenchmarkReport:
+    if manifest.traffic_periods is not None:
+        validate_stored_trials(manifest, records, resource_samples or [])
     return BenchmarkReport(
         schema_version="1.0",
         run_id=manifest.run_id,
@@ -450,6 +461,31 @@ def _format_trial_rate(value: float | None) -> str:
     if value is None:
         return "n/a"
     return f"{value:.2f} trials/s"
+
+
+def render_traffic_periods(periods: TrafficStatistics) -> list[str]:
+    lines = []
+    for name, stats in (("base", periods.base), ("burst", periods.burst)):
+        if stats is None:
+            lines.append(f"    {name}: n/a")
+            continue
+        timings = []
+        for label, distribution in (
+            ("latency", stats.client_duration_ns),
+            ("TTFT", stats.ttft_ns),
+            ("delay", stats.scheduling_delay_ns),
+        ):
+            values = (
+                f"{_format_duration(distribution.median)}/{_format_duration(distribution.p95)}"
+                if distribution
+                else "n/a"
+            )
+            timings.append(f"{label} median/p95={values}")
+        lines.append(
+            f"    {name}: {stats.total_trial_count} trials, "
+            f"failure rate={stats.failure_rate:.1%}, " + ", ".join(timings)
+        )
+    return lines
 
 
 def render_benchmark_report(report: BenchmarkReport) -> str:
@@ -604,6 +640,8 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                 ),
             ]
         )
+        if group.traffic_periods is not None:
+            lines.extend(render_traffic_periods(group.traffic_periods))
         lines.extend(gpu_lines)
         for name, counts in group.observation_counts.items():
             field = f"{name}_distribution" if name.endswith("_per_second") else name

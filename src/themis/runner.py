@@ -12,7 +12,13 @@ from typing import Any, Literal, Protocol
 
 from pydantic import Field, field_validator, model_validator
 
-from themis.arrivals import plan_arrivals, realized_scheduled_rate, validate_schedule
+from themis.arrivals import (
+    TrafficPeriod,
+    plan_arrivals,
+    realized_scheduled_rate,
+    traffic_period,
+    validate_schedule,
+)
 from themis.backend import (
     GenerationRequest,
     GenerationResponse,
@@ -44,6 +50,9 @@ from themis.workload import load_cases
 
 # measures individual case for a model
 class ModelMeasurement(StrictModel):
+    traffic_period: TrafficPeriod | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     model_name: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
     repetition: int = Field(ge=1)
@@ -105,6 +114,9 @@ class ErrorInformation(StrictModel):
 
 
 class TrialRecord(StrictModel):
+    traffic_period: TrafficPeriod | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     schema_version: Literal["1.0"]
     model_name: str = Field(min_length=1)
     case_id: str = Field(min_length=1)
@@ -156,6 +168,7 @@ class TrialRecord(StrictModel):
                 != self.request_rate_per_second
                 or self.measurement.scheduled_offset_ns != self.scheduled_offset_ns
                 or self.measurement.scheduling_delay_ns != self.scheduling_delay_ns
+                or self.measurement.traffic_period != self.traffic_period
             ):
                 raise ValueError("trial identity must match its measurement")
         elif self.error is None or self.measurement is not None:
@@ -210,8 +223,25 @@ class DistributionStatistics(MetricStatistics):
     p95: float
 
 
+class PeriodStatistics(StrictModel):
+    total_trial_count: int = Field(gt=0)
+    failed_trial_count: int = Field(ge=0)
+    failure_rate: float = Field(ge=0, le=1)
+    client_duration_ns: DistributionStatistics | None
+    ttft_ns: DistributionStatistics | None
+    scheduling_delay_ns: DistributionStatistics | None
+
+
+class TrafficStatistics(StrictModel):
+    base: PeriodStatistics | None
+    burst: PeriodStatistics | None
+
+
 # efficiency
 class ModelPerformanceSummary(StrictModel):
+    traffic_periods: TrafficStatistics | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     observation_counts: dict[str, ObservationCounts] = Field(default_factory=dict)
     model_name: str = Field(min_length=1)
     client_concurrency: int = Field(default=1, ge=1)
@@ -368,6 +398,7 @@ def run_model(
     scheduling_delay_ns: int | None = None,
     scorer: Scorer | None = None,
     execution_segment_id: str = "initial",
+    period: TrafficPeriod | None = None,
 ) -> ModelMeasurement:
     validate_backend_capabilities(backend, benchmark)
     selected_scorer = scorer or create_scorer(
@@ -382,6 +413,7 @@ def run_model(
         response_text = response.text
         score_result = selected_scorer.score(response_text, case.expected)
         measurement = ModelMeasurement(
+            traffic_period=period,
             model_name=model_name,
             case_id=case.id,
             repetition=repetition,
@@ -409,6 +441,7 @@ def run_model(
     except Exception as error:
         if record_trial is not None:
             failed_record = TrialRecord(
+                traffic_period=period,
                 schema_version="1.0",
                 model_name=model_name,
                 case_id=case.id,
@@ -436,6 +469,7 @@ def run_model(
     if record_trial is not None:
         record_trial(
             TrialRecord(
+                traffic_period=period,
                 schema_version="1.0",
                 model_name=model_name,
                 case_id=case.id,
@@ -566,7 +600,7 @@ def _measure_rate_limited_jobs(
     execution_segment_id: str,
     offsets_ns: list[int],
 ) -> tuple[list[ModelMeasurement], int]:
-    request_rate = benchmark.execution.request_rate_per_second
+    request_rate = benchmark.execution.resolved_request_rate_per_second
     if request_rate is None:
         raise ValueError("request rate is required for rate-limited execution")
 
@@ -609,6 +643,9 @@ def _measure_rate_limited_jobs(
                 scheduling_delay_ns,
                 scorer,
                 execution_segment_id,
+                period=traffic_period(benchmark.execution.burst, offsets_ns[job_index])
+                if benchmark.execution.burst is not None
+                else None,
             )
             futures.append(future)
             pending.add(future)
@@ -643,7 +680,7 @@ def _execute_warm_model(
             resource_sampler_factory,
             model_name,
             client_concurrency,
-            benchmark.execution.request_rate_per_second,
+            benchmark.execution.resolved_request_rate_per_second,
             record_resource,
         )
         measured_started_ns = monotonic_ns()
@@ -827,7 +864,7 @@ def execute_benchmark(
                     sampler_factory,
                     model_name,
                     client_concurrency,
-                    benchmark.execution.request_rate_per_second,
+                    benchmark.execution.resolved_request_rate_per_second,
                     collect_resource,
                 )
                 measured_started_ns = clock()
@@ -985,6 +1022,40 @@ def trial_statistics(
     return counts, distributions
 
 
+def traffic_statistics(
+    items: list[TrialRecord] | list[ModelMeasurement],
+) -> TrafficStatistics:
+    """Group by planned period across cycles. Failed trials still have delays."""
+
+    def summarize(period: str) -> PeriodStatistics | None:
+        trials = [
+            item
+            for item in items
+            if item.traffic_period is not None and item.traffic_period.period == period
+        ]
+        if not trials:
+            return None
+        measurements = [
+            item.measurement if isinstance(item, TrialRecord) else item
+            for item in trials
+        ]
+        failed = measurements.count(None)
+        return PeriodStatistics(
+            total_trial_count=len(trials),
+            failed_trial_count=failed,
+            failure_rate=failed / len(trials),
+            client_duration_ns=describe_trials(
+                [m.client_duration_ns for m in measurements if m is not None]
+            ),
+            ttft_ns=describe_trials([m.ttft_ns for m in measurements if m is not None]),
+            scheduling_delay_ns=describe_trials(
+                [t.scheduling_delay_ns for t in trials]
+            ),
+        )
+
+    return TrafficStatistics(base=summarize("base"), burst=summarize("burst"))
+
+
 def aggregate_performance(
     measurements: list[ModelMeasurement],
     model_wall_durations_ns: dict[tuple[str, int], int] | dict[str, int] | None = None,
@@ -1035,6 +1106,9 @@ def aggregate_performance(
         counts, distributions = trial_statistics(model_measurements, phase_records)
         summaries.append(
             ModelPerformanceSummary(
+                traffic_periods=traffic_statistics(phase_records or model_measurements)
+                if model_measurements[0].traffic_period is not None
+                else None,
                 model_name=model_name,
                 client_concurrency=client_concurrency,
                 measured_run_count=len(model_measurements),

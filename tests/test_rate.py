@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from themis import persistence, runner
-from themis.arrivals import plan_arrivals, realized_scheduled_rate
+from themis.arrivals import plan_arrivals, realized_scheduled_rate, traffic_period
 from themis.config import BenchmarkCase, BenchmarkSpec, ExecutionConfig
 from themis.ollama import OllamaBackend
 from themis.persistence import (
@@ -132,7 +132,7 @@ class BoundedClient:
 
 
 def make_benchmark(
-    *, rate: float = 2, concurrency: int = 1, **arrival: object
+    *, rate: float | None = 2, concurrency: int = 1, **arrival: object
 ) -> BenchmarkSpec:
     return BenchmarkSpec.model_validate(
         {
@@ -164,6 +164,209 @@ def make_cases() -> list[BenchmarkCase]:
         BenchmarkCase(id="two", input="Two", expected="yes"),
         BenchmarkCase(id="three", input="Three", expected="yes"),
     ]
+
+
+BURST = {
+    "base_rate_per_second": 1,
+    "burst_rate_per_second": 4,
+    "base_duration_seconds": 1,
+    "burst_duration_seconds": 0.5,
+}
+
+
+def burst_benchmark(seed: int = 0, concurrency: int = 1) -> BenchmarkSpec:
+    return make_benchmark(
+        rate=None,
+        concurrency=concurrency,
+        arrival_distribution="bursty",
+        arrival_seed=seed,
+        burst=BURST,
+    )
+
+
+@pytest.mark.parametrize("field", BURST)
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), True])
+def test_burst_rejects_invalid_period_parameters(field: str, value: float) -> None:
+    with pytest.raises(ValidationError):
+        make_benchmark(
+            rate=None, arrival_distribution="bursty", burst={**BURST, field: value}
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"burst": {**BURST, "burst_rate_per_second": 1}},
+        {"burst": {**BURST, "burst_rate_per_second": 0.5}},
+        {"burst": None},
+        {"arrival_distribution": "poisson"},
+        {"request_rate_per_second": 2},
+        {"gamma_shape": 2},
+        {"mode": "cold", "warmup_runs": 0},
+        {"client_concurrency_levels": [1, 2]},
+    ],
+)
+def test_burst_rejects_incompatible_execution(override: dict[str, object]) -> None:
+    document = burst_benchmark().execution.model_dump()
+    document.pop("client_concurrency")
+    with pytest.raises(ValidationError):
+        ExecutionConfig.model_validate({**document, **override})
+
+
+def test_burst_boundaries_and_skipped_cycles(monkeypatch: pytest.MonkeyPatch) -> None:
+    execution = burst_benchmark().execution
+    assert execution.resolved_request_rate_per_second == 2
+    assert "request_rate_per_second" not in execution.model_dump()
+    # Each cycle consumes 3 units of intensity, 1 in base and 2 in burst.
+    gaps = iter([0.5, 0.5, 1, 1, 7.5])
+    monkeypatch.setattr(Random, "expovariate", lambda self, rate: next(gaps))
+    offsets = plan_arrivals(execution, 6)
+    assert offsets == [0, 500000000, 1000000000, 1250000000, 1500000000, 5625000000]
+    labels = [traffic_period(execution.burst, offset) for offset in offsets]
+    assert [(label.period, label.cycle_index) for label in labels] == [
+        ("base", 0),
+        ("base", 0),
+        ("burst", 0),
+        ("burst", 0),
+        ("base", 1),
+        ("burst", 3),
+    ]
+
+
+def test_seeded_burst_schedule_and_client_backpressure() -> None:
+    benchmark = burst_benchmark()
+    offsets = plan_arrivals(benchmark.execution, 3)
+    assert offsets == plan_arrivals(burst_benchmark().execution, 3)
+    assert offsets != plan_arrivals(burst_benchmark(seed=1).execution, 3)
+    assert plan_arrivals(benchmark.execution, 0) == []
+    clock = FakeClock()
+    records = []
+    walls = {}
+    measurements = execute_benchmark(
+        OllamaBackend(benchmark, TimedClient(clock, 2_000_000_000)),
+        benchmark,
+        make_cases(),
+        monotonic_ns=clock,
+        sleep=clock.sleep,
+        record_trial=records.append,
+        model_wall_durations_ns=walls,
+    )
+    assert [r.scheduled_offset_ns for r in records] == offsets * 2
+    assert [r.traffic_period.period for r in records] == ["base", "burst", "base"] * 2
+    assert [r.traffic_period.cycle_index for r in records] == [0, 0, 1] * 2
+    assert records[1].scheduling_delay_ns == 2_000_000_000 - offsets[1]
+    summary = aggregate_performance(measurements, walls)[0]
+    assert summary.offered_requests_per_second == 2
+    assert summary.achieved_requests_per_second == 0.5
+    assert (
+        summary.traffic_periods.burst.scheduling_delay_ns.mean
+        == records[1].scheduling_delay_ns
+    )
+    assert summary.traffic_periods.base.total_trial_count == 2
+    assert summary.traffic_periods.base.ttft_ns is None
+
+
+def test_resume_preserves_burst_period_and_cycle_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    benchmark = burst_benchmark()
+    benchmark.dataset = str(tmp_path / "unused.jsonl")
+    clock = FakeClock()
+    backend = OllamaBackend(benchmark, TimedClient(clock, 0))
+
+    def interrupt(_: float) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_resolved_benchmark(
+            backend,
+            benchmark,
+            make_cases(),
+            "test",
+            tmp_path,
+            run_id="burst",
+            monotonic_ns=clock,
+            sleep=interrupt,
+        )
+    directory = tmp_path / "burst"
+    manifest = load_run_manifest(directory / "manifest.json")
+    periods = manifest.traffic_periods
+    assert [p.original_offset_ns for p in periods] == manifest.arrival_offsets_ns
+    assert [(p.period, p.cycle_index) for p in periods] == [
+        ("base", 0),
+        ("burst", 0),
+        ("base", 1),
+    ]
+    partial = generate_stored_run_report(directory)
+    assert partial.groups[0].traffic_periods.burst is None
+    assert partial.groups[1].traffic_periods.base is None
+    assert "burst: n/a" in render_benchmark_report(partial)
+    invalid = manifest.model_dump()
+    invalid["traffic_periods"][1]["cycle_index"] += 1
+    with pytest.raises(ValidationError, match="traffic periods"):
+        RunManifest.model_validate(invalid)
+    monkeypatch.setattr(runner, "plan_arrivals", lambda *_: pytest.fail("resampled"))
+    clock.advance(10_000_000_000)
+    result = resume_persisted_benchmark(
+        backend, directory, monotonic_ns=clock, sleep=clock.sleep
+    )
+    records = load_trial_records(directory / "trials.jsonl")
+    assert [record.traffic_period for record in records] == periods * 2
+    assert [m.traffic_period for m in result.measurements] == periods * 2
+    assert records[1].scheduled_offset_ns == 0
+    assert (
+        records[2].scheduled_offset_ns
+        == periods[2].original_offset_ns - periods[1].original_offset_ns
+    )
+    assert (
+        BenchmarkResult.model_validate_json((directory / "result.json").read_bytes())
+        == result
+    )
+    report = generate_stored_run_report(directory)
+    assert BenchmarkReport.model_validate_json(report.model_dump_json()) == report
+    assert (
+        report.groups[0].traffic_periods
+        == result.performance_summaries[0].traffic_periods
+    )
+    assert report.groups[0].traffic_periods.burst.total_trial_count == 1
+    assert report.groups[0].traffic_periods.base.total_trial_count == 2
+
+
+def test_burst_failure_and_ttft_by_scheduled_period(tmp_path: Path) -> None:
+    benchmark = burst_benchmark()
+    clock = FakeClock()
+    store = RunPersistence.create(tmp_path, benchmark, make_cases(), "test")
+
+    class FailingClient(TimedClient):
+        def post(
+            self, url: str, *, json: dict[str, Any], timeout: float
+        ) -> StubResponse:
+            if json.get("prompt") == "Classify: Two":
+                raise RuntimeError("burst failure")
+            return super().post(url, json=json, timeout=timeout)
+
+    with pytest.raises(RuntimeError, match="burst failure"):
+        execute_benchmark(
+            OllamaBackend(benchmark, FailingClient(clock, 2_000_000_000)),
+            benchmark,
+            make_cases(),
+            record_trial=store.append_trial,
+            monotonic_ns=clock,
+            sleep=clock.sleep,
+            included_sequence_indices={1, 2},
+        )
+    records = load_trial_records(store.trials_path)
+    assert records[1].traffic_period.period == "burst"
+    assert records[1].scheduling_delay_ns > 0
+    records[0].measurement.ttft_ns = 17
+    group = build_benchmark_report(store.manifest, records).groups[0]
+    assert group.failure_rate == 0.5
+    assert group.traffic_periods.base.ttft_ns.median == 17
+    assert group.traffic_periods.base.failure_rate == 0
+    burst = group.traffic_periods.burst
+    assert burst.failure_rate == 1
+    assert burst.client_duration_ns is None and burst.ttft_ns is None
+    assert burst.scheduling_delay_ns.mean == records[1].scheduling_delay_ns
 
 
 @pytest.mark.parametrize(
@@ -327,13 +530,19 @@ def test_resumed_fixed_rate_phase_schedules_missing_trials_from_new_segment() ->
     ]
 
 
-@pytest.mark.parametrize("distribution", ["deterministic", "poisson", "gamma"])
+@pytest.mark.parametrize(
+    "distribution", ["deterministic", "poisson", "gamma", "bursty"]
+)
 def test_fixed_rate_never_exceeds_maximum_in_flight(distribution: str) -> None:
-    benchmark = make_benchmark(
-        rate=1_000_000_000,
-        concurrency=2,
-        arrival_distribution=distribution,
-        gamma_shape=0.5 if distribution == "gamma" else None,
+    benchmark = (
+        burst_benchmark(concurrency=2)
+        if distribution == "bursty"
+        else make_benchmark(
+            rate=1_000_000_000,
+            concurrency=2,
+            arrival_distribution=distribution,
+            gamma_shape=0.5 if distribution == "gamma" else None,
+        )
     )
     client = BoundedClient(expected_concurrency=2)
     clock = FakeClock()

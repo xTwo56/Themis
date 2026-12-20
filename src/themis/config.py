@@ -103,7 +103,49 @@ BackendConfig = Annotated[
 ]
 
 
-ArrivalDistribution = Literal["deterministic", "poisson", "gamma"]
+ArrivalDistribution = Literal["deterministic", "poisson", "gamma", "bursty"]
+
+
+class BurstConfig(StrictModel):
+    base_rate_per_second: FiniteFloat = Field(gt=0)
+    burst_rate_per_second: FiniteFloat = Field(gt=0)
+    base_duration_seconds: FiniteFloat = Field(gt=0)
+    burst_duration_seconds: FiniteFloat = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validate_periods(self) -> Self:
+        if self.burst_rate_per_second <= self.base_rate_per_second:
+            raise ValueError("burst rate must exceed base rate")
+        if (
+            not math.isfinite(self.cycle_seconds)
+            or not 0 < self.cycle_intensity < math.inf
+        ):
+            raise ValueError("burst cycle duration or intensity is out of range")
+        return self
+
+    @field_validator("base_duration_seconds", "burst_duration_seconds")
+    @classmethod
+    def duration_at_scheduler_precision(cls, value: float) -> float:
+        if not math.isfinite(value * 1e9) or value < 1e-9:
+            raise ValueError("traffic periods must be representable in nanoseconds")
+        return round(value * 1e9) / 1e9
+
+    @property
+    def cycle_ns(self) -> int:
+        return round(self.base_duration_seconds * 1e9) + round(
+            self.burst_duration_seconds * 1e9
+        )
+
+    @property
+    def cycle_seconds(self) -> float:
+        return self.base_duration_seconds + self.burst_duration_seconds
+
+    @property
+    def cycle_intensity(self) -> float:
+        return (
+            self.base_rate_per_second * self.base_duration_seconds
+            + self.burst_rate_per_second * self.burst_duration_seconds
+        )
 
 
 class ExecutionConfig(StrictModel):
@@ -116,6 +158,7 @@ class ExecutionConfig(StrictModel):
     arrival_distribution: ArrivalDistribution = "deterministic"
     arrival_seed: int = 0
     gamma_shape: FiniteFloat | None = Field(default=None, gt=0)
+    burst: BurstConfig | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="before")
     @classmethod
@@ -150,16 +193,20 @@ class ExecutionConfig(StrictModel):
             level > 1 for level in self.resolved_client_concurrency_levels
         ):
             raise ValueError("cold mode requires client concurrency of 1")
-        if self.mode == "cold" and self.request_rate_per_second is not None:
+        if (self.arrival_distribution == "bursty") != (self.burst is not None):
+            raise ValueError("burst settings are required only for bursty arrivals")
+        if self.burst is not None and self.request_rate_per_second is not None:
+            raise ValueError("bursty arrivals cannot specify request_rate_per_second")
+        if self.mode == "cold" and self.resolved_request_rate_per_second is not None:
             raise ValueError("cold mode does not allow fixed request rates")
         if (
             self.client_concurrency_levels is not None
-            and self.request_rate_per_second is not None
+            and self.resolved_request_rate_per_second is not None
         ):
             raise ValueError(
                 "fixed request rates cannot be combined with concurrency sweeps"
             )
-        if self.request_rate_per_second is None and (
+        if self.resolved_request_rate_per_second is None and (
             self.arrival_distribution != "deterministic" or self.arrival_seed != 0
         ):
             raise ValueError("arrival settings require request_rate_per_second")
@@ -168,6 +215,12 @@ class ExecutionConfig(StrictModel):
         if self.arrival_distribution != "gamma" and self.gamma_shape is not None:
             raise ValueError("gamma_shape is only valid for gamma arrivals")
         return self
+
+    @property
+    def resolved_request_rate_per_second(self) -> float | None:
+        if self.burst is not None:
+            return self.burst.cycle_intensity / self.burst.cycle_seconds
+        return self.request_rate_per_second
 
     @property
     def resolved_client_concurrency_levels(self) -> list[int]:

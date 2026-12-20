@@ -250,13 +250,13 @@ def compare_stored_runs(
         baseline_report.groups,
         baseline_manifest.benchmark_spec.backend.type,
         baseline_manifest.benchmark_spec.scorer,
-        baseline_manifest.benchmark_spec.execution.request_rate_per_second,
+        baseline_manifest.benchmark_spec.execution.resolved_request_rate_per_second,
     )
     candidate_groups = indexed(
         candidate_report.groups,
         candidate_manifest.benchmark_spec.backend.type,
         candidate_manifest.benchmark_spec.scorer,
-        candidate_manifest.benchmark_spec.execution.request_rate_per_second,
+        candidate_manifest.benchmark_spec.execution.resolved_request_rate_per_second,
     )
     shared_keys = sorted(baseline_groups.keys() & candidate_groups.keys())
     groups = []
