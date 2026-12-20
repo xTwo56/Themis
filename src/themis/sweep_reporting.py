@@ -12,7 +12,12 @@ from themis.persistence import (
     load_trial_records,
     validate_stored_trials,
 )
-from themis.reporting import ModelModeReport, build_model_groups, render_traffic_periods
+from themis.reporting import (
+    ModelModeReport,
+    build_model_groups,
+    render_streaming,
+    render_traffic_periods,
+)
 from themis.runner import DistributionStatistics
 from themis.sweep_manifest import (
     CandidateRun,
@@ -145,6 +150,8 @@ def render_sweep_report(report: SweepReport) -> str:
                     f"scheduled RPS={_value(group.realized_scheduled_requests_per_second)}, "
                     f"scheduling delay median/p95 (ms)={_timings(group.scheduling_delay_ns)}"
                 )
+            if group.streaming is not None:
+                lines.extend(render_streaming(group.streaming))
             if group.traffic_periods is not None:
                 lines.extend(render_traffic_periods(group.traffic_periods))
             inputs = group.prompt_token_count

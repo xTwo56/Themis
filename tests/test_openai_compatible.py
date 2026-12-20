@@ -1,6 +1,6 @@
 import json
 from collections.abc import Iterator
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -12,7 +12,9 @@ from themis import runner
 from themis.config import BenchmarkCase, BenchmarkSpec, load_benchmark
 from themis.openai_compatible import OpenAICompatibleBackend
 from themis.persistence import load_run_manifest, run_persisted_benchmark
-from themis.runner import execute_benchmark, run_model
+from themis.runner import BenchmarkResult, execute_benchmark, run_model
+from themis.sweep import resume_sweep, run_sweep
+from themis.sweep_reporting import generate_stored_sweep_report, render_sweep_report
 
 
 class Response:
@@ -166,6 +168,7 @@ def test_health_and_buffered_completion_mapping(
     assert measurement.response_text == "positive"
     assert measurement.prompt_token_count == 4
     assert measurement.output_token_count == 1
+    assert measurement.stream_timing is None
     assert measurement.ollama_duration_ns is None
     assert measurement.load_duration_ns is None
     assert "secret-value" not in measurement.model_dump_json()
@@ -190,7 +193,7 @@ def test_streaming_sse_reconstructs_text_usage_and_ttft(
     ]
     spec = benchmark(response_mode="streaming")
     client = Client(stream_lines=lines)
-    times = iter([100, 160, 300])
+    times = iter([100, 160, 230, 300])
     monkeypatch.setattr(runner.time, "perf_counter_ns", lambda: next(times))
 
     measurement = run_model(
@@ -203,6 +206,8 @@ def test_streaming_sse_reconstructs_text_usage_and_ttft(
 
     assert measurement.response_text == "positive"
     assert measurement.ttft_ns == 60
+    assert measurement.stream_timing.chunk_arrival_offsets_ns == [60, 130]
+    assert measurement.stream_timing.estimated_tpot_ns == 70
     assert measurement.client_duration_ns == 200
     assert measurement.prompt_token_count == 4
     assert measurement.output_token_count == 2
@@ -293,3 +298,55 @@ def test_backend_configuration_and_null_timings_survive_persistence(
     assert manifest.benchmark_spec.backend.api_key_env == "LOCAL_API_KEY"
     assert "do-not-persist" not in (run_directory / "manifest.json").read_text()
     assert "do-not-persist" not in (run_directory / "result.json").read_text()
+
+
+def test_resumed_sweep_rebuilds_streaming_metrics_from_trial_offsets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = benchmark(response_mode="streaming")
+    spec.dataset = "cases.jsonl"
+    spec.execution.repetitions = 2
+    (tmp_path / "cases.jsonl").write_text(
+        '{"id":"one","input":"great","expected":"positive"}\n'
+    )
+    (tmp_path / "base.yaml").write_text(yaml.safe_dump(spec.model_dump(mode="json")))
+    sweep = tmp_path / "sweep.yaml"
+    sweep.write_text(
+        "benchmark: base.yaml\nparameters: [{name: model, values: [model-a]}]\n"
+    )
+    lines = [
+        'data: {"choices":[{"text":"posi"}]}',
+        'data: {"choices":[{"text":"tive"}]}',
+        "data: [DONE]",
+    ]
+
+    class InterruptingClient(Client):
+        def stream(self, *args: Any, **kwargs: Any) -> StreamResponse:
+            if len(self.requests) == 3:  # Health check, warm-up, one saved trial.
+                raise KeyboardInterrupt
+            return super().stream(*args, **kwargs)
+
+    times = iter([0, 10, 30, 50, 60, 1000, 1010, 1050, 1100])
+    monkeypatch.setattr(runner.time, "perf_counter_ns", times.__next__)
+    client = InterruptingClient(stream_lines=lines)
+
+    def session(config: BenchmarkSpec):
+        return nullcontext(OpenAICompatibleBackend(config, client))
+
+    output = tmp_path / "results"
+    with pytest.raises(KeyboardInterrupt):
+        run_sweep(sweep, output, session, print)
+    (directory,) = output.iterdir()
+    client = Client(stream_lines=lines)
+    resume_sweep(directory, session, print)
+    report = generate_stored_sweep_report(directory)
+    candidate = report.candidates[0]
+    result = BenchmarkResult.model_validate_json(
+        (directory / candidate.run_id / "result.json").read_bytes()
+    )
+    stats = candidate.groups[0].streaming
+    assert stats == result.performance_summaries[0].streaming
+    assert stats.inter_chunk_latency_ns.sample_count == 2
+    assert stats.inter_chunk_latency_ns.median == 30
+    assert stats.estimated_tpot_ns is None  # No usage event.
+    assert "inter-chunk latency (2 gaps)" in render_sweep_report(report)

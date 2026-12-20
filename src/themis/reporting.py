@@ -21,9 +21,11 @@ from themis.runner import (
     DistributionStatistics,
     ModelMeasurement,
     ObservationCounts,
+    StreamingStatistics,
     TrafficStatistics,
     TrialRecord,
     describe_trials,
+    streaming_statistics,
     traffic_statistics,
     trial_statistics,
 )
@@ -78,6 +80,7 @@ class ScoringStatistics(StrictModel):
 
 
 class ModelModeReport(StrictModel):
+    streaming: StreamingStatistics | None = None
     traffic_periods: TrafficStatistics | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -242,6 +245,7 @@ def _group_report(
         )
         distributions[name] = stats
     return ModelModeReport(
+        streaming=streaming_statistics(measurements),
         traffic_periods=traffic_statistics(records)
         if arrival_distribution == "bursty"
         else None,
@@ -463,6 +467,29 @@ def _format_trial_rate(value: float | None) -> str:
     return f"{value:.2f} trials/s"
 
 
+def render_streaming(stats: StreamingStatistics) -> list[str]:
+    duration = stats.streaming_duration_ns
+    gaps = stats.inter_chunk_latency_ns
+    tpot = stats.estimated_tpot_ns
+    return [
+        (
+            f"    content chunks: median {stats.chunk_count.median:g} "
+            f"({stats.chunk_count.sample_count} streams), "
+            f"stream duration median {_format_duration(duration.median if duration else None)}"
+        ),
+        (
+            f"    inter-chunk latency ({gaps.sample_count if gaps else 0} gaps): "
+            f"median {_format_duration(gaps.median if gaps else None)}, "
+            f"p95 {_format_duration(gaps.p95 if gaps else None)}, "
+            f"max {_format_duration(gaps.maximum if gaps else None)}"
+        ),
+        (
+            f"    estimated TPOT ({tpot.sample_count if tpot else 0} streams): "
+            f"median {_format_duration(tpot.median if tpot else None)}"
+        ),
+    ]
+
+
 def render_traffic_periods(periods: TrafficStatistics) -> list[str]:
     lines = []
     for name, stats in (("base", periods.base), ("burst", periods.burst)):
@@ -640,6 +667,8 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                 ),
             ]
         )
+        if group.streaming is not None:
+            lines.extend(render_streaming(group.streaming))
         if group.traffic_periods is not None:
             lines.extend(render_traffic_periods(group.traffic_periods))
         lines.extend(gpu_lines)

@@ -4,6 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from math import sqrt
 from pathlib import Path
 from statistics import mean, median, variance
@@ -48,6 +49,40 @@ from themis.scoring import Scorer, ScorerIdentity, create_scorer
 from themis.workload import load_cases
 
 
+def _estimate_tpot_ns(
+    duration_ns: int | None, tokens: int | None, chunk_count: int
+) -> float | None:
+    # One chunk may contain several tokens. Never substitute chunk count for usage.
+    if not duration_ns or tokens is None or tokens < 2 or tokens < chunk_count:
+        return None
+    return duration_ns / (tokens - 1)
+
+
+class StreamTiming(StrictModel):
+    """Completed stream only. Offsets are relative to the client request start."""
+
+    chunk_arrival_offsets_ns: list[int]
+    chunk_count: int = Field(ge=0)
+    streaming_duration_ns: int | None = Field(ge=0)
+    estimated_tpot_ns: float | None = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validate_offsets(self) -> "StreamTiming":
+        offsets = self.chunk_arrival_offsets_ns
+        if len(offsets) != self.chunk_count:
+            raise ValueError("stream chunk count does not match arrival offsets")
+        if offsets and (offsets[0] < 0 or any(a > b for a, b in pairwise(offsets))):
+            raise ValueError("stream offsets must be nonnegative and nondecreasing")
+        duration = offsets[-1] - offsets[0] if len(offsets) >= 2 else None
+        if self.streaming_duration_ns != duration:
+            raise ValueError("stream duration does not match arrival offsets")
+        return self
+
+    @property
+    def inter_chunk_latencies_ns(self) -> list[int]:
+        return [b - a for a, b in pairwise(self.chunk_arrival_offsets_ns)]
+
+
 # measures individual case for a model
 class ModelMeasurement(StrictModel):
     traffic_period: TrafficPeriod | None = Field(
@@ -72,6 +107,7 @@ class ModelMeasurement(StrictModel):
 
     client_duration_ns: int = Field(gt=0)
     ttft_ns: int | None = Field(default=None, gt=0)
+    stream_timing: StreamTiming | None = None
     ollama_duration_ns: int | None = Field(default=None, gt=0)
     load_duration_ns: int | None = Field(default=None, ge=0)
 
@@ -93,6 +129,30 @@ class ModelMeasurement(StrictModel):
             value is None for value in scheduling_values
         ):
             raise ValueError("rate-limited measurements require scheduled timing")
+        return self
+
+    @model_validator(mode="after")
+    def validate_stream_timing(self) -> "ModelMeasurement":
+        timing = self.stream_timing
+        if timing is None:
+            return self
+        offsets = timing.chunk_arrival_offsets_ns
+        if offsets and (
+            self.ttft_ns != max(1, offsets[0]) or offsets[-1] > self.client_duration_ns
+        ):
+            raise ValueError("stream offsets conflict with TTFT or client duration")
+        if (
+            timing.estimated_tpot_ns is not None
+            and timing.estimated_tpot_ns
+            != _estimate_tpot_ns(
+                timing.streaming_duration_ns,
+                self.output_token_count,
+                timing.chunk_count,
+            )
+        ):
+            raise ValueError(
+                "estimated TPOT conflicts with stream duration or token count"
+            )
         return self
 
     @property
@@ -223,6 +283,13 @@ class DistributionStatistics(MetricStatistics):
     p95: float
 
 
+class StreamingStatistics(StrictModel):
+    chunk_count: DistributionStatistics
+    streaming_duration_ns: DistributionStatistics | None
+    inter_chunk_latency_ns: DistributionStatistics | None
+    estimated_tpot_ns: DistributionStatistics | None
+
+
 class PeriodStatistics(StrictModel):
     total_trial_count: int = Field(gt=0)
     failed_trial_count: int = Field(ge=0)
@@ -239,6 +306,7 @@ class TrafficStatistics(StrictModel):
 
 # efficiency
 class ModelPerformanceSummary(StrictModel):
+    streaming: StreamingStatistics | None = None
     traffic_periods: TrafficStatistics | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -334,33 +402,55 @@ def _request_model(
     benchmark: BenchmarkSpec,
     case: BenchmarkCase,
     model_name: str,
-) -> tuple[GenerationResponse, int, int | None]:
+    clock_ns: Callable[[], int],
+) -> tuple[GenerationResponse, int, int | None, StreamTiming | None]:
     request = _generation_request(benchmark, case, model_name)
     if request.streaming:
-        return _request_streaming_model(backend, request)
+        return _request_streaming_model(backend, request, clock_ns)
 
-    started_ns = time.perf_counter_ns()
+    started_ns = clock_ns()
     response = backend.generate(request)
-    client_duration_ns = max(1, time.perf_counter_ns() - started_ns)
-    return response, client_duration_ns, None
+    client_duration_ns = max(1, clock_ns() - started_ns)
+    return response, client_duration_ns, None, None
 
 
 def _request_streaming_model(
     backend: InferenceBackend,
     request: GenerationRequest,
-) -> tuple[GenerationResponse, int, int | None]:
-    started_ns = time.perf_counter_ns()
+    clock_ns: Callable[[], int],
+) -> tuple[GenerationResponse, int, int | None, StreamTiming]:
+    offsets: list[int] = []
+    content: list[str] = []
     ttft_ns: int | None = None
     final_response: GenerationResponse | None = None
+    started_ns = clock_ns()
     for chunk in backend.generate_stream(request):
-        if chunk.text and ttft_ns is None:
-            ttft_ns = max(1, time.perf_counter_ns() - started_ns)
         if chunk.done:
+            # A terminal event may carry text. Retain legacy TTFT but never
+            # treat termination as another timed content chunk.
+            if chunk.text and ttft_ns is None:
+                ttft_ns = max(1, clock_ns() - started_ns)
             final_response = chunk.final_response
-    client_duration_ns = max(1, time.perf_counter_ns() - started_ns)
+        elif chunk.text:
+            offsets.append(clock_ns() - started_ns)
+            content.append(chunk.text)
+            if ttft_ns is None:
+                ttft_ns = max(1, offsets[0])
+    client_duration_ns = max(1, clock_ns() - started_ns)
     if final_response is None:
         raise ValueError("stream ended without a final response")
-    return final_response, client_duration_ns, ttft_ns
+    duration = offsets[-1] - offsets[0] if len(offsets) >= 2 else None
+    # Usage covers the whole response, including any untimed terminal text.
+    tpot = _estimate_tpot_ns(duration, final_response.output_token_count, len(offsets))
+    if tpot is not None and "".join(content) != final_response.text:
+        tpot = None
+    timing = StreamTiming(
+        chunk_arrival_offsets_ns=offsets,
+        chunk_count=len(offsets),
+        streaming_duration_ns=duration,
+        estimated_tpot_ns=tpot,
+    )
+    return final_response, client_duration_ns, ttft_ns, timing
 
 
 def validate_backend_capabilities(
@@ -399,6 +489,7 @@ def run_model(
     scorer: Scorer | None = None,
     execution_segment_id: str = "initial",
     period: TrafficPeriod | None = None,
+    clock_ns: Callable[[], int] | None = None,
 ) -> ModelMeasurement:
     validate_backend_capabilities(backend, benchmark)
     selected_scorer = scorer or create_scorer(
@@ -407,8 +498,8 @@ def run_model(
     )
     started_at = datetime.now(UTC)
     try:
-        response, client_duration_ns, ttft_ns = _request_model(
-            backend, benchmark, case, model_name
+        response, client_duration_ns, ttft_ns, stream_timing = _request_model(
+            backend, benchmark, case, model_name, clock_ns or time.perf_counter_ns
         )
         response_text = response.text
         score_result = selected_scorer.score(response_text, case.expected)
@@ -430,6 +521,7 @@ def run_model(
             score_details=score_result.details,
             client_duration_ns=client_duration_ns,
             ttft_ns=ttft_ns,
+            stream_timing=stream_timing,
             ollama_duration_ns=response.backend_duration_ns,
             load_duration_ns=response.load_duration_ns,
             prompt_token_count=response.prompt_token_count,
@@ -1022,6 +1114,26 @@ def trial_statistics(
     return counts, distributions
 
 
+def streaming_statistics(
+    measurements: list[ModelMeasurement],
+) -> StreamingStatistics | None:
+    """Pool individual gaps within completed responses, not trial percentiles."""
+    streams = [m.stream_timing for m in measurements if m.stream_timing is not None]
+    counts = describe_trials([s.chunk_count for s in streams])
+    if counts is None:
+        return None
+    return StreamingStatistics(
+        chunk_count=counts,
+        streaming_duration_ns=describe_trials(
+            [s.streaming_duration_ns for s in streams]
+        ),
+        inter_chunk_latency_ns=describe_trials(
+            [gap for s in streams for gap in s.inter_chunk_latencies_ns]
+        ),
+        estimated_tpot_ns=describe_trials([s.estimated_tpot_ns for s in streams]),
+    )
+
+
 def traffic_statistics(
     items: list[TrialRecord] | list[ModelMeasurement],
 ) -> TrafficStatistics:
@@ -1106,6 +1218,7 @@ def aggregate_performance(
         counts, distributions = trial_statistics(model_measurements, phase_records)
         summaries.append(
             ModelPerformanceSummary(
+                streaming=streaming_statistics(model_measurements),
                 traffic_periods=traffic_statistics(phase_records or model_measurements)
                 if model_measurements[0].traffic_period is not None
                 else None,

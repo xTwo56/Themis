@@ -333,6 +333,24 @@ scheduling delay. `observation_counts` lists valid and missing counts by metric.
 Missing values are excluded; zero is valid. Failed trials lack inference
 measurements but can still contribute a recorded scheduling delay.
 
+Successful streaming trials store `stream_timing` once per trial. Arrival
+offsets are monotonic nanoseconds from request start, observed when the
+adapter yields non-empty text. Whitespace counts; empty, metadata-only and
+terminal events do not. Text on a terminal event still counts for TTFT.
+Buffered and older records without offsets have no streaming statistics.
+Incomplete streams contribute failures, not partial timing samples.
+
+- **Streaming duration** spans the first and last timed chunks and is null
+  with fewer than two chunks.
+- **Inter-chunk latency** is the difference between consecutive offsets in
+  one response. Reports pool these gaps within each model and load phase
+  for the sample count, median, p95 and maximum, never across responses.
+- **Estimated time per output token (TPOT)** is streaming duration divided by
+  (reported output tokens − 1). It requires a positive span, timed text
+  covering the full response and at least as many reported tokens as timed
+  chunks. Otherwise it is null. Chunks can batch tokens, so this is not a
+  measurement of individual token arrivals.
+
 For n valid values, the arithmetic mean is Σx/n, sample variance is
 Σ(x − mean)²/(n − 1), and sample standard deviation is its square root.
 The coefficient of variation is standard deviation divided by mean (a ratio,
