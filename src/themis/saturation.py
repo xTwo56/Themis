@@ -1,11 +1,11 @@
 """Descriptive comparisons of adjacent, independently measured sweep loads."""
 
 import json
-from collections import defaultdict
+from dataclasses import dataclass
 from itertools import pairwise
 from typing import Literal
 
-from themis.config import StrictModel
+from themis.config import AggregateObjectives, StrictModel
 from themis.reporting import ModelModeReport
 from themis.sweep_manifest import CandidateRun, SweepManifest
 
@@ -154,9 +154,20 @@ def _compare(low: LoadPoint, high: LoadPoint, cap: int | None) -> LoadInterval:
     return interval
 
 
-def analyze_saturation(
+@dataclass
+class LoadSeries:
+    model_name: str
+    backend: str
+    axis: LoadAxis
+    fixed_client_concurrency: int | None
+    objectives: AggregateObjectives | None
+    observations: list[tuple[LoadPoint, ModelModeReport]]
+
+
+def comparable_loads(
     manifest: SweepManifest, groups: list[list[ModelModeReport]]
-) -> list[SaturationAnalysis]:
+) -> list[LoadSeries]:
+    """Keep both analyses on the same ordered candidates and validated statistics."""
     # Sweep parameters identify the experiment; use resolved settings for comparison.
     if not any(
         {"request_rate_per_second", "client_concurrency"}.intersection(
@@ -167,7 +178,7 @@ def analyze_saturation(
         return []
 
     # The manifest validates one shared file dataset or a fingerprint per synthetic workload.
-    series = defaultdict(list)
+    series = {}
     for candidate, phases in zip(manifest.candidates, groups, strict=True):
         spec = candidate.benchmark
         rate = spec.execution.resolved_request_rate_per_second
@@ -187,11 +198,27 @@ def analyze_saturation(
                 settings,
                 candidate.dataset_fingerprint,
             )
-            series[key].append(_point(candidate, group))
+            if key not in series:
+                series[key] = LoadSeries(
+                    group.model_name,
+                    spec.backend.type,
+                    axis,
+                    cap,
+                    spec.objectives.aggregate if spec.objectives else None,
+                    [],
+                )
+            series[key].observations.append((_point(candidate, group), group))
 
+    for curve in series.values():
+        curve.observations.sort(key=lambda item: (item[0].load, item[0].candidate_id))
+    return list(series.values())
+
+
+def analyze_saturation(curves: list[LoadSeries]) -> list[SaturationAnalysis]:
     analyses = []
-    for (model, backend, axis, cap, _, _), points in series.items():
-        points.sort(key=lambda p: (p.load, p.candidate_id))
+    for curve in curves:
+        points = [point for point, _ in curve.observations]
+        cap = curve.fixed_client_concurrency
         intervals = [_compare(a, b, cap) for a, b in pairwise(points)]
         statuses = {item.status for item in intervals}
         status = "insufficient"
@@ -201,9 +228,9 @@ def analyze_saturation(
             status = "not_observed"
         analyses.append(
             SaturationAnalysis(
-                model_name=model,
-                backend=backend,
-                axis=axis,
+                model_name=curve.model_name,
+                backend=curve.backend,
+                axis=curve.axis,
                 fixed_client_concurrency=cap,
                 latency_metric="scheduled_to_completion_p95_ns"
                 if cap is not None

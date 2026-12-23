@@ -269,8 +269,38 @@ class RequestObjectives(StrictModel):
         return self
 
 
+class AggregateObjectives(StrictModel):
+    max_p95_request_latency_ms: PositiveMilliseconds | None = None
+    max_p95_scheduled_to_completion_ms: PositiveMilliseconds | None = None
+    max_p95_ttft_ms: PositiveMilliseconds | None = None
+    max_p95_estimated_tpot_ms: PositiveMilliseconds | None = None
+    max_failure_rate: FiniteFloat | None = Field(default=None, ge=0, le=1)
+    min_pass_rate: FiniteFloat | None = Field(default=None, ge=0, le=1)
+    min_goodput_rps: FiniteFloat | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def require_limit(self) -> Self:
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("configure at least one aggregate objective")
+        return self
+
+
 class Objectives(StrictModel):
-    request: RequestObjectives
+    request: RequestObjectives | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    aggregate: AggregateObjectives | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
+    @model_validator(mode="after")
+    def validate_requirements(self) -> Self:
+        if self.request is None:
+            if self.aggregate is None:
+                raise ValueError("configure request or aggregate objectives")
+            if self.aggregate.min_goodput_rps is not None:
+                raise ValueError("min_goodput_rps requires request objectives")
+        return self
 
 
 class BenchmarkSpec(StrictModel):

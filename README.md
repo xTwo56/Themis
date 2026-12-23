@@ -163,6 +163,62 @@ mix of successful requests. Failure rate, realized scheduled RPS, scheduling
 delays and configured goodput provide context. Missing goodput stays
 unavailable. No interval establishes a capacity limit.
 
+### Workload capacity estimates
+
+Add aggregate service-level objectives (SLOs) to the sweep's base benchmark.
+For example, a rate sweep can require low failure rates, timely responses and
+at least four correct responses per second.
+
+```yaml
+objectives:
+  aggregate:
+    max_failure_rate: 0.01
+    max_p95_scheduled_to_completion_ms: 1500
+    min_goodput_rps: 4
+  request:
+    require_correct: true
+```
+
+All aggregate limits are optional and inclusive. Configure at least one to
+enable verification. Without aggregate objectives the report gives no
+capacity estimate. The available limits are as follows.
+
+| Limit | Evidence |
+| --- | --- |
+| `max_p95_request_latency_ms` | Client request duration |
+| `max_p95_scheduled_to_completion_ms` | Scheduling delay plus request duration, for scheduled traffic |
+| `max_p95_ttft_ms`, `max_p95_estimated_tpot_ms` | Recorded streaming timings |
+| `max_failure_rate` | Failed requests divided by all measured trials |
+| `min_pass_rate` | Scorer passes divided by successful requests |
+| `min_goodput_rps` | Qualifying requests per measured second, requires `objectives.request` |
+
+Use finite positive limits for milliseconds and goodput. Failure and pass
+rates are fractions from 0 to 1. Each configured p95 requires observations
+for every successful request. A known violation fails the load. Otherwise,
+missing required evidence leaves the outcome unavailable.
+
+Capacity uses the same independent groups and per-load eligibility checks
+as saturation analysis, including **20 successful requests** per completed
+load. It needs neither a plateau nor a minimum load step. The report lists
+the highest tested load meeting all aggregate SLOs and the highest verified
+pass. A rate-controlled pass additionally requires **successful RPS divided
+by realized scheduled RPS ≥ 95%**. The denominator uses recorded arrival
+offsets within execution segments. An absent rate leaves attainment unknown.
+Closed-loop loads are measured in concurrent clients and skip this check.
+
+The next failing load is the lowest known failure above the highest verified
+pass. A **provisional estimate** equals that passing load only when a higher
+failure bounds it, every point is evaluable and no failure precedes a later
+pass. Single loads, unavailable points and non-monotonic outcomes retain
+their individual results without a capacity estimate. All-pass sweeps leave
+the upper bound unobserved. All-fail sweeps have no verified pass.
+
+For example, passes at 5 and 10 RPS followed by a failure at 15 RPS yield a
+provisional estimate of 10 RPS. The report makes no claim about untested
+rates or sustained operation beyond the recorded measurement windows.
+Regenerate from stored evidence with `themis report <sweep-directory>`.
+The existing `--no-diagnostics` flag skips both sweep analyses.
+
 ### Synthetic length sweeps
 
 To use generated inputs, copy the included benchmark to `bench/length.yaml`.
@@ -425,7 +481,7 @@ Incomplete streams contribute failures, not partial timing samples.
 ### Request-level goodput
 
 Add any combination of these requirements to a benchmark or sweep base file.
-Omit `objectives` to disable goodput.
+Omit `objectives.request` to disable goodput.
 
 ```yaml
 objectives:

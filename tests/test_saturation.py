@@ -2,8 +2,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from themis.config import BenchmarkDataset, CandidateBenchmarkSpec
+from themis.config import BenchmarkDataset, CandidateBenchmarkSpec, Objectives
 from themis.persistence import RunPersistence, dataset_fingerprint
 from themis.planning import candidate_id
 from themis.runner import ErrorInformation, ModelMeasurement, TrialRecord
@@ -34,6 +35,8 @@ def candidate(
     pending: bool = False,
     model: str = "test",
     backend: str = "ollama",
+    objectives: dict | None = None,
+    arrival: str = "deterministic",
 ) -> CandidateRun:
     spec = CandidateBenchmarkSpec.model_validate(
         {
@@ -50,6 +53,7 @@ def candidate(
                 "repetitions": 24,
                 "client_concurrency": concurrency,
                 "request_rate_per_second": rate,
+                "arrival_distribution": arrival,
             },
             "backend": {
                 "type": backend,
@@ -59,7 +63,7 @@ def candidate(
             },
             "dataset": "data.jsonl",
             "scorer": "classification",
-            "objectives": {"request": {"require_correct": True}},
+            "objectives": objectives or {"request": {"require_correct": True}},
         }
     )
     result = CandidateRun(
@@ -280,3 +284,180 @@ def test_rate_plateau_with_growing_request_tail_and_no_delay(tmp_path: Path) -> 
     (curve,) = report.saturation
     assert curve.points[1].scheduling_delay_p95_ns == 0
     assert curve.intervals[0].possible_constraint == "inference_server"
+
+
+def test_capacity_separates_slo_pass_from_successful_rate_attainment(
+    tmp_path: Path,
+) -> None:
+    objectives = {
+        "request": {"require_correct": True},
+        "aggregate": {
+            "max_p95_request_latency_ms": 100,
+            "max_p95_scheduled_to_completion_ms": 200,
+            "max_failure_rate": 0.1,
+            "min_goodput_rps": 4,
+            "min_pass_rate": 0.95,
+        },
+    }
+    report = sweep(
+        tmp_path,
+        candidate(tmp_path, "high", rate=10, successes=22, objectives=objectives),
+        candidate(tmp_path, "low", rate=5, wall_ms=4800, objectives=objectives),
+    )
+    (analysis,) = report.capacity
+    assert analysis.highest_slo_pass_load == 10
+    assert analysis.highest_passing_load == analysis.provisional_capacity_load == 5
+    assert analysis.next_failing_load == 10
+    assert analysis.status == "provisional"
+    low, high = analysis.points
+    assert low.goodput_requests_per_second == pytest.approx(23 / 4.8)
+    assert low.aggregate_checks["max_p95_request_latency_ms"].observed == 100
+    assert high.rate_attainment.observed == pytest.approx(22 / 24)
+    assert high.rate_attainment.status == "failed"
+    assert report.candidates[0].groups[0].achieved_requests_per_second == 10
+    rendered = render_sweep_report(report)
+    assert "highest verified pass=5" in rendered
+    assert "next higher failure=10" in rendered
+    assert "minimum 95%" in rendered
+    assert SweepReport.model_validate_json(report.model_dump_json()) == report
+    assert generate_stored_sweep_report(tmp_path) == report
+    assert generate_stored_sweep_report(tmp_path, diagnostics=False).capacity is None
+
+
+def test_capacity_uses_realized_arrivals_and_keeps_missing_rates_unknown(
+    tmp_path: Path,
+) -> None:
+    objectives = {"aggregate": {"max_failure_rate": 0}}
+    report = sweep(
+        tmp_path,
+        candidate(
+            tmp_path, "random", rate=10, arrival="poisson", objectives=objectives
+        ),
+        candidate(tmp_path, "coincident", rate=1e12, objectives=objectives),
+    )
+    first, second = report.capacity
+    (random,) = first.points
+    assert random.realized_scheduled_requests_per_second != 10
+    assert random.rate_attainment.observed == pytest.approx(
+        random.successful_requests_per_second
+        / random.realized_scheduled_requests_per_second
+    )
+    assert second.points[0].rate_attainment.status == "unavailable"
+    assert second.highest_passing_load is None
+    assert second.highest_slo_pass_load == 1e12
+
+
+@pytest.mark.parametrize(
+    ("times", "expected", "highest", "failure"),
+    [
+        ([100, 120, 130], "provisional", 2, 3),
+        ([100, 130, 110, 150], "non_monotonic", 3, 4),
+        ([130, 140], "no_pass", None, None),
+        ([100, 110], "upper_bound_unobserved", 2, None),
+        ([100], "insufficient", 1, None),
+    ],
+)
+def test_closed_loop_capacity_only_brackets_monotonic_tested_loads(
+    tmp_path: Path,
+    times: list[int],
+    expected: str,
+    highest: int | None,
+    failure: int | None,
+) -> None:
+    report = sweep(
+        tmp_path,
+        *[
+            candidate(
+                tmp_path,
+                str(n),
+                concurrency=n,
+                request_ms=ms,
+                objectives={"aggregate": {"max_p95_request_latency_ms": 120}},
+            )
+            for n, ms in reversed(list(enumerate(times, 1)))
+        ],
+    )
+    (curve,) = report.capacity
+    assert curve.status == expected
+    assert curve.highest_passing_load == highest
+    assert curve.next_failing_load == failure
+    assert curve.provisional_capacity_load == (
+        highest if expected == "provisional" else None
+    )
+    assert all(
+        p.rate_attainment is None and p.goodput_requests_per_second is None
+        for p in curve.points
+    )
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_capacity_never_interpolates_across_unverified_points(
+    tmp_path: Path, pending: bool
+) -> None:
+    limits = {"aggregate": {"max_p95_request_latency_ms": 120}}
+    report = sweep(
+        tmp_path,
+        candidate(tmp_path, "one", objectives=limits),
+        candidate(
+            tmp_path,
+            "two",
+            concurrency=2,
+            successes=19,
+            pending=pending,
+            objectives=limits,
+        ),
+        candidate(tmp_path, "three", concurrency=3, request_ms=150, objectives=limits),
+    )
+    (curve,) = report.capacity
+    assert curve.status == "insufficient"
+    assert curve.points[1].status == "unavailable"
+    assert curve.highest_passing_load == 1 and curve.next_failing_load == 3
+    assert curve.provisional_capacity_load is None
+
+
+def test_capacity_missing_metrics_and_distinct_requirements(tmp_path: Path) -> None:
+    report = sweep(
+        tmp_path,
+        candidate(tmp_path, "no-aggregate"),
+        candidate(
+            tmp_path,
+            "missing",
+            concurrency=2,
+            objectives={
+                "aggregate": {
+                    "max_p95_ttft_ms": 10,
+                    "max_p95_estimated_tpot_ms": 1,
+                    "max_p95_scheduled_to_completion_ms": 5,
+                }
+            },
+        ),
+        candidate(
+            tmp_path,
+            "failed",
+            concurrency=3,
+            objectives={"aggregate": {"min_pass_rate": 1, "max_p95_ttft_ms": 10}},
+        ),
+    )
+    unconfigured, missing, failed = report.capacity
+    assert unconfigured.status == "no_aggregate_objectives"
+    assert all(c.highest_passing_load is None for c in report.capacity)
+    assert all(
+        c.status == "unavailable" for c in missing.points[0].aggregate_checks.values()
+    )
+    assert failed.points[0].status == "failed"
+
+
+@pytest.mark.parametrize(
+    "aggregate",
+    [
+        {},
+        {"max_failure_rate": 1.01},
+        {"min_pass_rate": -1},
+        {"max_p95_ttft_ms": 0},
+        {"max_p95_request_latency_ms": float("nan")},
+        {"min_goodput_rps": 1},
+    ],
+)
+def test_invalid_aggregate_objectives(aggregate: dict) -> None:
+    with pytest.raises(ValidationError):
+        Objectives.model_validate({"aggregate": aggregate})

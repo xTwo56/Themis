@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from themis.capacity import CapacityAnalysis, estimate_capacity
 from themis.config import BenchmarkDataset, StrictModel
 from themis.diagnostics import render_diagnostics
 from themis.goodput import render_goodput
@@ -23,7 +24,7 @@ from themis.reporting import (
     render_traffic_periods,
 )
 from themis.runner import DistributionStatistics
-from themis.saturation import SaturationAnalysis, analyze_saturation
+from themis.saturation import SaturationAnalysis, analyze_saturation, comparable_loads
 from themis.sweep_manifest import (
     CandidateRun,
     SweepStatus,
@@ -48,6 +49,9 @@ class SweepReport(StrictModel):
     sweep_id: str
     status: SweepStatus
     candidates: list[SweepCandidateReport] = Field(min_length=1)
+    capacity: list[CapacityAnalysis] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     saturation: list[SaturationAnalysis] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -108,13 +112,17 @@ def generate_stored_sweep_report(
         )
         for candidate in manifest.candidates
     ]
+    curves = (
+        comparable_loads(manifest, [c.groups for c in candidates])
+        if diagnostics
+        else []
+    )
     return SweepReport(
         sweep_id=manifest.sweep_id,
         status=manifest.status,
         candidates=candidates,
-        saturation=analyze_saturation(manifest, [c.groups for c in candidates])
-        if diagnostics
-        else None,
+        saturation=analyze_saturation(curves) if diagnostics else None,
+        capacity=[estimate_capacity(curve) for curve in curves] if curves else None,
     )
 
 
@@ -198,6 +206,8 @@ def render_sweep_report(report: SweepReport) -> str:
                     )
     if report.saturation:
         lines.extend(_render_saturation(report.saturation))
+    if report.capacity:
+        lines.extend(_render_capacity(report.capacity))
     return "\n".join(lines)
 
 
@@ -241,4 +251,50 @@ def _render_saturation(analyses: list[SaturationAnalysis]) -> list[str]:
             if interval.possible_constraint:
                 line += f", possible constraint: {interval.possible_constraint.replace('_', ' ')}"
             lines.append(line)
+    return lines
+
+
+def _render_capacity(analyses: list[CapacityAnalysis]) -> list[str]:
+    lines = ["Workload capacity (tested loads only, sustained capacity unverified)"]
+    for analysis in analyses:
+        cap = analysis.fixed_client_concurrency
+        axis = f"offered RPS at concurrency={cap}" if cap else "closed-loop concurrency"
+        lines.append(
+            f"  {analysis.model_name} [{analysis.backend}] {axis}: "
+            f"{analysis.status.replace('_', ' ')}"
+        )
+        if analysis.status == "no_aggregate_objectives":
+            continue
+        lines.append(
+            f"    highest aggregate SLO pass={_value(analysis.highest_slo_pass_load)}, "
+            f"highest verified pass={_value(analysis.highest_passing_load)}, "
+            f"next higher failure={_value(analysis.next_failing_load)}, "
+            f"provisional estimate={_value(analysis.provisional_capacity_load)}"
+        )
+        for point in analysis.points:
+            line = f"    {point.load:g} ({point.candidate_id}): {point.status}"
+            if point.exclusion_reason:
+                line += f" ({point.exclusion_reason})"
+            lines.append(line)
+            if point.load == analysis.highest_passing_load:
+                lines.append(
+                    f"      {point.successful_trials} successes in "
+                    f"{_value(point.measured_wall_duration_ns / 1e9)} s, "
+                    f"successful RPS={_value(point.successful_requests_per_second)}, "
+                    f"goodput RPS={_value(point.goodput_requests_per_second)}, "
+                    f"request p95 ms={_milliseconds(point.request_p95_ns)}, "
+                    f"failure rate={_value(point.failure_rate, '.1%')}"
+                )
+            if point.rate_attainment:
+                check = point.rate_attainment
+                lines.append(
+                    f"      realized scheduled RPS={_value(point.realized_scheduled_requests_per_second)}, "
+                    f"attainment={_value(check.observed, '.1%')} (minimum {check.threshold:.0%}, {check.status}), "
+                    f"scheduled-to-completion p95 ms={_milliseconds(point.scheduled_to_completion_p95_ns)}"
+                )
+            for name, check in point.aggregate_checks.items():
+                lines.append(
+                    f"      {name}: {_value(check.observed)} "
+                    f"(threshold {check.threshold:g}, {check.status})"
+                )
     return lines
