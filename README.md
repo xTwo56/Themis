@@ -121,6 +121,48 @@ manifest and child records, including after an interruption or failure:
 uv run --frozen themis report results/<sweep-id>
 ```
 
+### Offline saturation analysis
+
+Sweep reports compare adjacent loads in increasing order. Sweep
+`request_rate_per_second` at fixed `client_concurrency`, or sweep
+`client_concurrency` without a request rate for closed-loop analysis. If
+both vary, each concurrency gets its own rate curve. The report separates
+models, backend settings, datasets, workload shapes, generation options,
+objectives, arrival distributions and other non-load settings. Candidate
+summaries retain plan order. Each point in `report.json` links back by
+candidate ID. Regenerate with `themis report <sweep-directory>`.
+Use `--no-diagnostics` to skip this analysis.
+
+The following rules apply to each adjacent pair.
+
+- Require two completed loads at least 20% apart, each with positive measured
+  wall time and at least 20 successful requests with complete timing. Rate
+  sweeps also require an increase in realized scheduled RPS. This measures
+  the arrival schedule, which can differ from actual client dispatch.
+- Divide successful requests by measured group wall seconds, including
+  drain and failed requests' time and excluding gaps between execution
+  segments. The existing achieved RPS includes failed requests in its count.
+- Flag **potential saturation** when successful RPS stays within ±10% of
+  the lower load's value and nearest-rank p95 rises by at least 25%.
+  Rate sweeps use each successful request's scheduling delay plus client
+  duration before computing p95. Closed-loop sweeps use client duration.
+  A larger throughput drop falls outside this plateau rule.
+- Report insufficient evidence for unusable intervals. Incomplete candidates,
+  bursty workloads, unresolved wall times and short samples cannot contribute
+  to a finding. The analysis never bridges a missing or excluded load.
+  A curve needs one evaluable pair to report an observation or its absence.
+
+At the higher rate, scheduling delay p95 of at least 20% of scheduled-to-
+completion p95, or request p95 growth below 25%, suggests dispatch pressure.
+If peak in-flight requests also reach the configured cap, the report flags a
+possible client concurrency constraint. Otherwise it flags dispatch. The
+remaining findings, including closed-loop plateaus, are consistent with
+possible inference-server saturation. Client timings alone cannot establish
+the cause. These p95 comparisons are heuristic, and failures can change the
+mix of successful requests. Failure rate, realized scheduled RPS, scheduling
+delays and configured goodput provide context. Missing goodput stays
+unavailable. No interval establishes a capacity limit.
+
 ### Synthetic length sweeps
 
 To use generated inputs, copy the included benchmark to `bench/length.yaml`.

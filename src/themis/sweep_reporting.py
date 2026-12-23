@@ -1,4 +1,4 @@
-"""Offline, candidate-local summaries of a persisted sweep."""
+"""Offline candidate summaries and load comparisons for a persisted sweep."""
 
 from pathlib import Path
 from typing import Literal
@@ -23,6 +23,7 @@ from themis.reporting import (
     render_traffic_periods,
 )
 from themis.runner import DistributionStatistics
+from themis.saturation import SaturationAnalysis, analyze_saturation
 from themis.sweep_manifest import (
     CandidateRun,
     SweepStatus,
@@ -47,6 +48,9 @@ class SweepReport(StrictModel):
     sweep_id: str
     status: SweepStatus
     candidates: list[SweepCandidateReport] = Field(min_length=1)
+    saturation: list[SaturationAnalysis] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 def _candidate_report(
@@ -98,15 +102,19 @@ def generate_stored_sweep_report(
 ) -> SweepReport:
     """Rebuild each candidate in plan order, without relying on cached reports."""
     manifest = load_sweep_manifest(directory)
+    candidates = [
+        _candidate_report(
+            directory, candidate, manifest.dataset_for(candidate), diagnostics
+        )
+        for candidate in manifest.candidates
+    ]
     return SweepReport(
         sweep_id=manifest.sweep_id,
         status=manifest.status,
-        candidates=[
-            _candidate_report(
-                directory, candidate, manifest.dataset_for(candidate), diagnostics
-            )
-            for candidate in manifest.candidates
-        ],
+        candidates=candidates,
+        saturation=analyze_saturation(manifest, [c.groups for c in candidates])
+        if diagnostics
+        else None,
     )
 
 
@@ -188,4 +196,49 @@ def render_sweep_report(report: SweepReport) -> str:
                         f"    GPU {gpu.device_id} peak={gpu.utilization_percent.peak:g}%, "
                         f"VRAM={gpu.vram_used_bytes.peak / 1048576:.1f} MiB"
                     )
+    if report.saturation:
+        lines.extend(_render_saturation(report.saturation))
     return "\n".join(lines)
+
+
+def _milliseconds(ns: float | None) -> str:
+    return _value(ns / 1e6 if ns is not None else None)
+
+
+def _render_saturation(analyses: list[SaturationAnalysis]) -> list[str]:
+    lines = ["Saturation analysis (heuristic, cause unconfirmed)"]
+    for analysis in analyses:
+        cap = analysis.fixed_client_concurrency
+        axis = f"offered RPS at concurrency={cap}" if cap else "closed-loop concurrency"
+        lines.append(
+            f"  {analysis.model_name} [{analysis.backend}] {axis}: {analysis.status.replace('_', ' ')}"
+        )
+        if not analysis.intervals:
+            lines.append("    requires at least two comparable load levels")
+        for point in analysis.points:
+            evidence = (
+                f"    {point.load:g} ({point.candidate_id}): {point.successful_trials} successes, "
+                f"successful RPS={_value(point.successful_requests_per_second)}, "
+                f"request p95 ms={_milliseconds(point.request_p95_ns)}, "
+                f"goodput RPS={_value(point.goodput_requests_per_second)}, "
+                f"failure rate={_value(point.failure_rate, '.1%')}"
+            )
+            if cap:
+                evidence += (
+                    f", scheduled-to-completion p95 ms={_milliseconds(point.scheduled_to_completion_p95_ns)}, "
+                    f"delay p95 ms={_milliseconds(point.scheduling_delay_p95_ns)}, "
+                    f"realized scheduled RPS={_value(point.realized_scheduled_requests_per_second)}, "
+                    f"peak in flight={point.peak_in_flight_requests or 'n/a'}"
+                )
+            if point.exclusion_reason:
+                evidence += f", excluded ({point.exclusion_reason})"
+            lines.append(evidence)
+        for interval in analysis.intervals:
+            line = (
+                f"    {interval.lower_load:g} to {interval.upper_load:g}: "
+                f"{interval.status.replace('_', ' ')} ({interval.reason})"
+            )
+            if interval.possible_constraint:
+                line += f", possible constraint: {interval.possible_constraint.replace('_', ' ')}"
+            lines.append(line)
+    return lines

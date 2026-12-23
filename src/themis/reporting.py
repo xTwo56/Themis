@@ -130,6 +130,9 @@ class ModelModeReport(StrictModel):
     prompt_tokens_per_second: float | None = Field(default=None, ge=0.0)
     output_tokens_per_second: float | None = Field(default=None, ge=0.0)
     measured_wall_duration_ns: int | None = Field(default=None, gt=0)
+    successful_requests_per_second: float | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None
+    )
     completed_trials_per_second: float | None = Field(default=None, ge=0.0)
     offered_requests_per_second: float | None = Field(default=None, gt=0.0)
     arrival_distribution: ArrivalDistribution | None = None
@@ -244,6 +247,7 @@ def _group_report(
         if segment_spans
         else None
     )
+    valid_wall_ns = measured_wall_ns if all(segment_spans) else None
     achieved_requests_per_second = (
         len(records) / (measured_wall_ns / 1_000_000_000)
         if measured_wall_ns is not None
@@ -264,9 +268,7 @@ def _group_report(
         )
         distributions[name] = stats
     return ModelModeReport(
-        goodput=measure_goodput(
-            records, requirements, measured_wall_ns if all(segment_spans) else None
-        )
+        goodput=measure_goodput(records, requirements, valid_wall_ns)
         if requirements
         else None,
         latency_breakdown=latency_breakdown(measurements, distributions, backend_name),
@@ -340,6 +342,11 @@ def _group_report(
             "output_duration_ns",
         ),
         measured_wall_duration_ns=measured_wall_ns,
+        successful_requests_per_second=len(successful_records)
+        * 1_000_000_000
+        / valid_wall_ns
+        if valid_wall_ns
+        else None,
         completed_trials_per_second=achieved_requests_per_second,
         offered_requests_per_second=offered_requests_per_second,
         arrival_distribution=arrival_distribution
