@@ -865,7 +865,10 @@ def test_selection_persists_without_changing_requests_or_candidate_ids(
     path = write_sweep(tmp_path)
     original = plan_sweep(load_sweep(path))
     document = yaml.safe_load(path.read_text())
-    document["selection"] = {"constraints": {"max_failure_rate": 0}}
+    document["selection"] = {
+        "constraints": {"max_failure_rate": 0},
+        "objectives": [{"metric": "pass_rate", "direction": "maximize"}],
+    }
     path.write_text(yaml.safe_dump(document))
     client = StubClient()
     monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
@@ -881,6 +884,8 @@ def test_selection_persists_without_changing_requests_or_candidate_ids(
     )
     report = read_sweep_report(directory)
     assert all(c.feasibility.status == "feasible" for c in report.candidates)
+    assert {p.comparison_group for p in report.pareto.points} == {1}
+    assert all(p.status == "non_dominated" for p in report.pareto.points)
     monkeypatch.setattr(
         cli, "_backend_session", lambda _: pytest.fail("backend opened")
     )

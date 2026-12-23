@@ -14,6 +14,7 @@ from themis.feasibility import (
     render_feasibility,
 )
 from themis.goodput import render_goodput
+from themis.pareto import ParetoAnalysis, analyze_pareto, comparison_key, render_pareto
 from themis.persistence import (
     atomic_write_text,
     load_resource_samples,
@@ -57,6 +58,7 @@ class SweepReport(StrictModel):
     sweep_id: str
     status: SweepStatus
     candidates: list[SweepCandidateReport] = Field(min_length=1)
+    pareto: ParetoAnalysis | None = Field(default=None, exclude_if=lambda v: v is None)
     capacity: list[CapacityAnalysis] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -71,7 +73,8 @@ def _candidate_report(
     dataset: BenchmarkDataset,
     diagnostics: bool,
     selection: SweepSelection | None,
-) -> SweepCandidateReport:
+) -> tuple[SweepCandidateReport, str | None]:
+    child = None
     run = directory / candidate.run_id
     records = []
     samples = []
@@ -98,7 +101,7 @@ def _candidate_report(
         if not group.total_trial_count:
             group.failure_rate = None
     workload = candidate.benchmark.workload
-    return SweepCandidateReport(
+    report = SweepCandidateReport(
         candidate_id=candidate.candidate_id,
         run_id=candidate.run_id,
         status=candidate.status,
@@ -111,6 +114,10 @@ def _candidate_report(
         if selection
         else None,
     )
+    key = None
+    if selection and selection.objectives and child and candidate.status == "completed":
+        key = comparison_key(candidate, child, groups)
+    return report, key
 
 
 def generate_stored_sweep_report(
@@ -118,7 +125,7 @@ def generate_stored_sweep_report(
 ) -> SweepReport:
     """Rebuild each candidate in plan order, without relying on cached reports."""
     manifest = load_sweep_manifest(directory)
-    candidates = [
+    observations = [
         _candidate_report(
             directory,
             candidate,
@@ -128,6 +135,8 @@ def generate_stored_sweep_report(
         )
         for candidate in manifest.candidates
     ]
+    candidates = [candidate for candidate, _ in observations]
+    objectives = manifest.selection.objectives if manifest.selection else None
     curves = (
         comparable_loads(manifest, [c.groups for c in candidates])
         if diagnostics
@@ -137,6 +146,7 @@ def generate_stored_sweep_report(
         sweep_id=manifest.sweep_id,
         status=manifest.status,
         candidates=candidates,
+        pareto=analyze_pareto(objectives, observations) if objectives else None,
         saturation=analyze_saturation(curves) if diagnostics else None,
         capacity=[estimate_capacity(curve) for curve in curves] if curves else None,
     )
@@ -222,6 +232,8 @@ def render_sweep_report(report: SweepReport) -> str:
                         f"    GPU {gpu.device_id} peak={gpu.utilization_percent.peak:g}%, "
                         f"VRAM={gpu.vram_used_bytes.peak / 1048576:.1f} MiB"
                     )
+    if report.pareto:
+        lines.extend(render_pareto(report.pareto))
     if report.saturation:
         lines.extend(_render_saturation(report.saturation))
     if report.capacity:

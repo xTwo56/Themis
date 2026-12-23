@@ -170,6 +170,53 @@ The sweep stores the constraints in `sweep.json`. Run `themis report
 selection constraints affect feasibility. Capacity and saturation retain
 their own evidence rules. Selection preserves candidate order and IDs.
 
+### Pareto frontiers
+
+To compare feasible configurations, add an ordered list of objectives to
+the sweep's `selection` block. For example, this sweep compares latency
+and successful throughput among configurations with at most 1% failures.
+
+```yaml
+selection:
+  constraints:
+    max_failure_rate: 0.01
+  objectives:
+    - metric: p95_request_latency_ms
+      direction: minimize
+    - metric: successful_rps
+      direction: maximize
+```
+
+Use the feasibility metric names without the `min_` or `max_` prefix.
+The same units and prerequisites apply. Each metric can appear once and
+requires an explicit `minimize` or `maximize` direction. List order only
+controls display. For example, `goodput_rps` requires request objectives,
+and `peak_host_ram_mib` and `peak_device_vram_mib` retain benchmark-host
+scope.
+
+Themis compares completed, feasible candidates with finite observations
+for every objective in every model phase. Comparison groups hold the
+dataset, prompt, workload shape, output budget, scoring, execution and
+arrival schedule, concurrency, backend and other measurement settings
+fixed. Temperature, context length and an explicitly swept model can vary.
+The recorded OS, platform, Python and backend versions and observed GPU
+inventory must match. These records cannot verify identical physical
+hardware or background activity.
+
+A candidate dominates another when it is at least as good on every
+objective and strictly better on at least one. For multi-model candidates
+the rule applies across all matching phases without averaging. Tied
+configurations retain their own IDs. The non-dominated candidates in each
+group form its frontier, including a lone eligible candidate.
+
+The `pareto.points` list in `report.json` preserves plan order. It includes
+comparison group numbers, per-model values and exclusion reasons. Each
+dominated point identifies the first dominating candidate in plan order
+and the metrics on which it was strictly better. Comparisons use observed
+values at stored precision and make no claim of statistical significance.
+Regenerate offline with `themis report <sweep-directory>`, including with
+`--no-diagnostics`. Omit `selection.objectives` to skip frontier analysis.
+
 ### Offline saturation analysis
 
 Sweep reports compare adjacent loads in increasing order. Sweep

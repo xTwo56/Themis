@@ -442,38 +442,74 @@ class SelectionConstraints(AggregateObjectives):
     max_peak_host_ram_mib: FiniteFloat | None = Field(default=None, gt=0)
     max_peak_device_vram_mib: FiniteFloat | None = Field(default=None, gt=0)
 
-    def validate_metrics(
-        self, benchmark: BenchmarkSpec, *, sweeping_rate: bool = False
-    ) -> None:
-        if self.min_goodput_rps is not None and (
-            benchmark.objectives is None or benchmark.objectives.request is None
-        ):
-            raise ValueError("min_goodput_rps requires request objectives")
-        if (
-            self.max_p95_ttft_ms is not None
-            or self.max_p95_estimated_tpot_ms is not None
-        ) and benchmark.response_mode != "streaming":
-            raise ValueError("TTFT and estimated TPOT constraints require streaming")
-        if (
-            self.max_p95_scheduled_to_completion_ms is not None
-            and not sweeping_rate
-            and benchmark.execution.resolved_request_rate_per_second is None
-        ):
-            raise ValueError("scheduled latency constraints require scheduled traffic")
-        if (
-            self.max_peak_host_ram_mib is not None
-            or self.max_peak_device_vram_mib is not None
-        ) and not benchmark.resources.enabled:
-            raise ValueError("memory constraints require enabled resource sampling")
-        if (
-            self.max_peak_device_vram_mib is not None
-            and benchmark.resources.gpu_provider == "none"
-        ):
-            raise ValueError("VRAM constraints require a GPU provider")
+
+def constraint_metric(name: str) -> str:
+    """Strip the min_ or max_ bound from a validated constraint name."""
+    return name.partition("_")[2]
+
+
+class ParetoObjective(StrictModel):
+    metric: str
+    direction: Literal["minimize", "maximize"]
+
+    @field_validator("metric")
+    @classmethod
+    def known_metric(cls, value: str) -> str:
+        if value not in {
+            constraint_metric(name) for name in SelectionConstraints.model_fields
+        }:
+            raise ValueError(f"unsupported optimization metric: {value}")
+        return value
 
 
 class SweepSelection(StrictModel):
     constraints: SelectionConstraints
+    objectives: list[ParetoObjective] | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
+
+    @field_validator("objectives")
+    @classmethod
+    def unique_objectives(
+        cls, values: list[ParetoObjective] | None
+    ) -> list[ParetoObjective] | None:
+        if values and len({o.metric for o in values}) != len(values):
+            raise ValueError("each optimization metric must appear only once")
+        return values
+
+    def validate_metrics(
+        self, benchmark: BenchmarkSpec, *, sweeping_rate: bool = False
+    ) -> None:
+        metrics = {
+            constraint_metric(name)
+            for name in self.constraints.model_dump(exclude_none=True)
+        }
+        metrics.update(o.metric for o in self.objectives or [])
+        if "goodput_rps" in metrics and (
+            benchmark.objectives is None or benchmark.objectives.request is None
+        ):
+            raise ValueError("goodput_rps requires request objectives")
+        if (
+            metrics & {"p95_ttft_ms", "p95_estimated_tpot_ms"}
+            and benchmark.response_mode != "streaming"
+        ):
+            raise ValueError("TTFT and estimated TPOT require streaming")
+        if (
+            "p95_scheduled_to_completion_ms" in metrics
+            and not sweeping_rate
+            and benchmark.execution.resolved_request_rate_per_second is None
+        ):
+            raise ValueError("scheduled latency requires scheduled traffic")
+        if (
+            metrics & {"peak_host_ram_mib", "peak_device_vram_mib"}
+            and not benchmark.resources.enabled
+        ):
+            raise ValueError("memory metrics require enabled resource sampling")
+        if (
+            "peak_device_vram_mib" in metrics
+            and benchmark.resources.gpu_provider == "none"
+        ):
+            raise ValueError("VRAM requires a GPU provider")
 
 
 class SweepSpec(StrictModel):
@@ -505,7 +541,7 @@ class LoadedSweep(SweepSpec):
     @model_validator(mode="after")
     def execution_is_compatible(self) -> Self:
         if self.selection:
-            self.selection.constraints.validate_metrics(
+            self.selection.validate_metrics(
                 self.base_benchmark,
                 sweeping_rate=any(
                     p.name == "request_rate_per_second" for p in self.parameters

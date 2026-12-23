@@ -5,9 +5,13 @@ from typing import Literal
 from pydantic import Field
 
 from themis.config import SelectionConstraints, StrictModel
-from themis.objectives import ObjectiveCheck, check_threshold, evaluate_objectives
+from themis.objectives import (
+    ObjectiveCheck,
+    check_threshold,
+    evaluate_objectives,
+    peak_device,
+)
 from themis.reporting import ModelModeReport
-from themis.resources import MEBIBYTE
 from themis.sweep_manifest import CandidateRun
 
 Decision = Literal["feasible", "infeasible", "indeterminate"]
@@ -33,26 +37,9 @@ class CandidateFeasibility(StrictModel):
 def _phase(
     group: ModelModeReport, constraints: SelectionConstraints, complete: bool
 ) -> PhaseFeasibility:
-    resources = group.resource_summary if complete else None
-    gpu = max(
-        resources.gpu_devices if resources else [],
-        key=lambda device: device.vram_used_bytes.peak,
-        default=None,
-    )
+    gpu = peak_device(group) if complete else None
     if complete:
-        results = evaluate_objectives(
-            group,
-            constraints,
-            additional_metrics={
-                "min_successful_rps": group.successful_requests_per_second,
-                "max_peak_host_ram_mib": resources.system_ram_used_bytes.peak / MEBIBYTE
-                if resources
-                else None,
-                "max_peak_device_vram_mib": gpu.vram_used_bytes.peak / MEBIBYTE
-                if gpu
-                else None,
-            },
-        )
+        results = evaluate_objectives(group, constraints)
     else:
         results = {
             name: check_threshold(None, threshold, minimum=name.startswith("min_"))

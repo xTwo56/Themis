@@ -53,7 +53,7 @@ class SweepManifest(StrictModel):
         for candidate in self.candidates:
             spec = candidate.benchmark
             if self.selection:
-                self.selection.constraints.validate_metrics(spec)
+                self.selection.validate_metrics(spec)
             dataset = self.dataset_for(candidate)
             if spec.workload is None:
                 if (

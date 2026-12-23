@@ -806,3 +806,104 @@ def test_selection_missing_stream_timing_is_unavailable(
         for phase in candidate.feasibility.by_model.values():
             check = phase.checks["max_p95_estimated_tpot_ms"]
             assert check.observed is None and check.status == "unavailable"
+
+
+def test_pareto_keeps_model_phases_and_handles_missing_memory(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    objectives = [
+        {"metric": "p95_ttft_ms", "direction": "minimize"},
+        {"metric": "pass_rate", "direction": "maximize"},
+    ]
+
+    def analyze(constraints):
+        measured_sweep.selection = SweepSelection.model_validate(
+            {
+                "constraints": constraints,
+                "objectives": objectives,
+            }
+        )
+        (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
+        return generate_stored_sweep_report(tmp_path).pareto.points
+
+    first, second = analyze({"max_failure_rate": 0})
+    assert first.values_by_model["second"]["p95_ttft_ms"] == 0.000006
+    assert first.values_by_model["first"]["p95_ttft_ms"] == 0.000012
+    # The first candidate alone has a GPU recorded, so compare within each environment.
+    assert first.comparison_group != second.comparison_group
+    assert first.status == second.status == "non_dominated"
+    first, second = analyze({"max_peak_host_ram_mib": 1})
+    assert first.exclusion_reason == second.exclusion_reason == "indeterminate"
+    objectives.extend(
+        [
+            {"metric": "peak_device_vram_mib", "direction": "minimize"},
+            {"metric": "peak_host_ram_mib", "direction": "minimize"},
+        ]
+    )
+    first, second = analyze({"max_failure_rate": 0})
+    assert first.status == second.status == "excluded"
+    assert first.values_by_model["second"]["peak_device_vram_mib"] == 100 / 2**20
+    assert first.values_by_model["second"]["peak_host_ram_mib"] == 123 / 2**20
+    assert first.values_by_model["first"]["peak_device_vram_mib"] is None
+    assert "first/peak_device_vram_mib" in first.exclusion_reason
+
+
+@pytest.mark.parametrize(
+    "objectives",
+    [
+        [],
+        [{"metric": "pass_rate"}],
+        [{"metric": "pass_rate", "direction": "auto"}],
+        [{"metric": "unknown", "direction": "minimize"}],
+        [{"metric": "goodput_rps", "direction": "maximize"}],
+        [{"metric": "peak_host_ram_mib", "direction": "minimize"}],
+        [
+            {"metric": "pass_rate", "direction": "minimize"},
+            {"metric": "pass_rate", "direction": "maximize"},
+        ],
+    ],
+)
+def test_pareto_rejects_invalid_objectives(tmp_path: Path, objectives: list) -> None:
+    path = write_sweep(tmp_path, [{"name": "temperature", "values": [0]}])
+    document = yaml.safe_load(path.read_text())
+    document["selection"] = {
+        "constraints": {"max_failure_rate": 1},
+        "objectives": objectives,
+    }
+    path.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValidationError):
+        load_sweep(path)
+
+
+def test_pareto_respects_explicit_directions_across_all_phases(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    # These two candidates have identical platform metadata. Remove the optional
+    # GPU inventory from the fixture to compare them in the same environment.
+    (tmp_path / "child-0" / "resources.jsonl").write_text("")
+
+    def points(direction: str):
+        measured_sweep.selection = SweepSelection.model_validate(
+            {
+                "constraints": {"max_failure_rate": 0},
+                "objectives": [
+                    {"metric": "pass_rate", "direction": "maximize"},
+                    {"metric": "p95_request_latency_ms", "direction": direction},
+                ],
+            }
+        )
+        (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
+        return generate_stored_sweep_report(tmp_path).pareto.points
+
+    first, second = points("minimize")
+    assert second.dominated_by == first.candidate_id
+    assert second.strictly_better_metrics == [
+        "second/pass_rate",
+        "second/p95_request_latency_ms",
+        "first/pass_rate",
+        "first/p95_request_latency_ms",
+    ]
+    first, second = points("maximize")
+    assert first.status == second.status == "non_dominated"

@@ -4,7 +4,12 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from themis.config import BenchmarkDataset, CandidateBenchmarkSpec, Objectives
+from themis.config import (
+    BenchmarkDataset,
+    CandidateBenchmarkSpec,
+    Objectives,
+    SweepSelection,
+)
 from themis.persistence import RunPersistence, dataset_fingerprint
 from themis.planning import candidate_id
 from themis.runner import ErrorInformation, ModelMeasurement, TrialRecord
@@ -37,6 +42,8 @@ def candidate(
     backend: str = "ollama",
     objectives: dict | None = None,
     arrival: str = "deterministic",
+    budget: int = 8,
+    version: str = "offline",
 ) -> CandidateRun:
     spec = CandidateBenchmarkSpec.model_validate(
         {
@@ -46,7 +53,7 @@ def candidate(
             "generation": {
                 "temperature": temperature,
                 "context_length": 512,
-                "max_output_tokens": 8,
+                "max_output_tokens": budget,
             },
             "execution": {
                 "warmup_runs": 1,
@@ -80,7 +87,7 @@ def candidate(
     if pending:
         return result
     store = RunPersistence.create(
-        root, spec, DATA.root, "offline", run_id=name, started_at=START
+        root, spec, DATA.root, version, run_id=name, started_at=START
     )
     offsets = store.manifest.arrival_offsets_ns
     rows = []
@@ -126,13 +133,16 @@ def candidate(
     return result
 
 
-def sweep(root: Path, *runs: CandidateRun) -> SweepReport:
+def sweep(
+    root: Path, *runs: CandidateRun, selection: SweepSelection | None = None
+) -> SweepReport:
     manifest = SweepManifest(
         schema_version="1.0",
         sweep_id="offline",
         status="running" if any(r.status == "pending" for r in runs) else "completed",
         dataset=DATA,
         candidates=list(runs),
+        selection=selection,
     )
     (root / "sweep.json").write_text(manifest.model_dump_json())
     return write_sweep_report(root)
@@ -461,3 +471,84 @@ def test_capacity_missing_metrics_and_distinct_requirements(tmp_path: Path) -> N
 def test_invalid_aggregate_objectives(aggregate: dict) -> None:
     with pytest.raises(ValidationError):
         Objectives.model_validate({"aggregate": aggregate})
+
+
+def test_pareto_tradeoffs_ties_exclusions_and_witnesses(tmp_path: Path) -> None:
+    selection = SweepSelection.model_validate(
+        {
+            "constraints": {"max_failure_rate": 0},
+            "objectives": [
+                {"metric": "p95_request_latency_ms", "direction": "minimize"},
+                {"metric": "successful_rps", "direction": "maximize"},
+                {"metric": "goodput_rps", "direction": "maximize"},
+            ],
+        }
+    )
+    report = sweep(
+        tmp_path,
+        candidate(tmp_path, "fast", temperature=0, request_ms=50),
+        candidate(tmp_path, "slow", temperature=0.1, request_ms=100),
+        candidate(tmp_path, "busy", temperature=0.2, request_ms=60, wall_ms=1800),
+        candidate(tmp_path, "tie", temperature=0.3, request_ms=50),
+        candidate(
+            tmp_path, "lower-throughput", temperature=0.4, request_ms=50, wall_ms=3000
+        ),
+        candidate(
+            tmp_path,
+            "failed-limit",
+            temperature=0.5,
+            successes=23,
+            request_ms=10,
+            wall_ms=1000,
+        ),
+        candidate(tmp_path, "pending", temperature=0.6, pending=True),
+        selection=selection,
+    )
+    points = report.pareto.points
+    assert [p.candidate_id for p in points] == [
+        c.candidate_id for c in report.candidates
+    ]
+    fast, slow, busy, tie, lower, excluded, pending = points
+    assert fast.values_by_model == tie.values_by_model
+    assert fast.candidate_id != tie.candidate_id
+    assert fast.status == busy.status == tie.status == "non_dominated"
+    assert slow.status == lower.status == "dominated"
+    assert slow.dominated_by == lower.dominated_by == fast.candidate_id
+    assert slow.strictly_better_metrics == ["p95_request_latency_ms"]
+    assert lower.strictly_better_metrics == ["successful_rps", "goodput_rps"]
+    assert pending.status == excluded.status == "excluded"
+    assert excluded.exclusion_reason == "infeasible"
+    assert pending.exclusion_reason == "candidate pending"
+    assert f"dominated by {fast.candidate_id}" in render_sweep_report(report)
+    before = (tmp_path / "report.json").read_bytes()
+    assert write_sweep_report(tmp_path) == report
+    assert before == (tmp_path / "report.json").read_bytes()
+    assert SweepReport.model_validate_json(before) == report
+    assert (
+        generate_stored_sweep_report(tmp_path, diagnostics=False).pareto
+        == report.pareto
+    )
+
+
+def test_pareto_isolates_environment_workload_and_load(tmp_path: Path) -> None:
+    selection = SweepSelection.model_validate(
+        {
+            "constraints": {"max_failure_rate": 1},
+            "objectives": [{"metric": "failure_rate", "direction": "minimize"}],
+        }
+    )
+    report = sweep(
+        tmp_path,
+        candidate(tmp_path, "base"),
+        candidate(tmp_path, "worse", temperature=1, successes=23),
+        candidate(tmp_path, "load", concurrency=2, successes=23),
+        candidate(tmp_path, "rate", rate=10, successes=23),
+        candidate(tmp_path, "version", temperature=0.4, version="other", successes=23),
+        candidate(tmp_path, "backend", backend="openai_compatible", successes=23),
+        candidate(tmp_path, "budget", budget=16, successes=23),
+        selection=selection,
+    )
+    points = report.pareto.points
+    assert [p.comparison_group for p in points] == [1, 1, 2, 3, 4, 5, 6]
+    assert points[1].status == "dominated"
+    assert all(p.status == "non_dominated" for p in points[2:])
