@@ -1,11 +1,18 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
+from pydantic import ValidationError
 
 from themis import persistence
-from themis.config import BenchmarkCase, BenchmarkSpec, RegexScorerConfig
+from themis.config import (
+    BenchmarkCase,
+    BenchmarkSpec,
+    Objectives,
+    RegexScorerConfig,
+    RequestObjectives,
+)
 from themis.persistence import RunPersistence
 from themis.reporting import (
     BenchmarkReport,
@@ -16,6 +23,7 @@ from themis.reporting import (
 from themis.runner import (
     ErrorInformation,
     ModelMeasurement,
+    StreamTiming,
     TrialRecord,
     aggregate_performance,
 )
@@ -584,3 +592,158 @@ def test_report_export_is_atomic_and_round_trips(
     assert replacements == [output_path]
     assert loaded == report
     assert not list(store.run_directory.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "5", float("inf"), float("nan")])
+def test_invalid_request_thresholds(limit: object) -> None:
+    for field in RequestObjectives.model_fields:
+        if field.startswith("max_"):
+            with pytest.raises(ValidationError):
+                RequestObjectives.model_validate({field: limit})
+
+
+def test_stored_goodput_uses_segment_spans_and_paired_evidence(tmp_path: Path) -> None:
+    benchmark = make_benchmark()
+    benchmark.objectives = Objectives.model_validate(
+        {
+            "request": {
+                "max_request_latency_ms": 10,
+                "max_scheduled_to_completion_ms": 12,
+                "max_ttft_ms": 2,
+                "max_estimated_tpot_ms": 4,
+                "require_correct": True,
+            }
+        }
+    )
+    store = RunPersistence.create(tmp_path, benchmark, make_cases(), "offline")
+    start = datetime.now(UTC)
+    for index, (begin, end) in enumerate([(0, 2), (1, 4), (90, 91)]):
+        segment = "initial" if index < 2 else "resume"
+        common = {
+            "model_name": "model-a",
+            "case_id": "case-one",
+            "repetition": 1,
+            "sequence_index": index + 1,
+            "execution_segment_id": segment,
+            "request_rate_per_second": 1.0,
+            "scheduled_offset_ns": 0,
+            "scheduling_delay_ns": 2_000_000,
+        }
+        scale = index + 1
+        measurement = ModelMeasurement(
+            **common,
+            response_text="yes",
+            raw_response={},
+            client_duration_ns=scale * 10_000_000,
+            is_correct=index == 0,
+            ttft_ns=scale * 2_000_000,
+            output_token_count=3,
+            stream_timing=StreamTiming(
+                chunk_arrival_offsets_ns=[scale * 2_000_000, scale * 10_000_000],
+                chunk_count=2,
+                streaming_duration_ns=scale * 8_000_000,
+                estimated_tpot_ns=scale * 4_000_000,
+            ),
+        )
+        store.append_trial(
+            TrialRecord(
+                **common,
+                schema_version="1.0",
+                execution_mode="cold",
+                started_at=start + timedelta(seconds=begin),
+                finished_at=start + timedelta(seconds=end),
+                status="succeeded",
+                measurement=measurement,
+            )
+        )
+    report = generate_stored_run_report(store.run_directory, diagnostics=False)
+    stats = report.groups[0].goodput
+    assert (stats.qualifying_count, stats.violating_count) == (1, 2)
+    assert stats.violation_counts == dict.fromkeys(
+        [
+            "request_latency",
+            "scheduled_to_completion",
+            "ttft",
+            "estimated_tpot",
+            "correctness",
+        ],
+        2,
+    )
+    assert stats.requests_per_second == 1 / 5
+    assert report.groups[1].goodput.requests_per_second is None
+    assert "goodput: 0.2 requests/s" in render_benchmark_report(report)
+
+
+def test_missing_evidence_and_failures(tmp_path: Path) -> None:
+    benchmark = make_benchmark()
+    benchmark.objectives = Objectives.model_validate(
+        {
+            "request": {
+                "max_ttft_ms": 5,
+                "max_estimated_tpot_ms": 2,
+                "max_scheduled_to_completion_ms": 10,
+                "require_correct": True,
+            }
+        }
+    )
+    store = RunPersistence.create(tmp_path, benchmark, make_cases(), "offline")
+    for correct in [False, None, True]:
+        measurement = (
+            None
+            if correct is None
+            else make_measurement(
+                "model-a",
+                client_duration_ns=100,
+                prompt_token_count=1,
+                prompt_duration_ns=1,
+                output_token_count=1,
+                output_duration_ns=1,
+                is_correct=correct,
+            )
+        )
+        record = make_record("model-a", measurement=measurement, failed=correct is None)
+        record.finished_at += timedelta(seconds=1)
+        store.append_trial(record)
+        report = generate_stored_run_report(store.run_directory)
+        stats = report.groups[0].goodput
+        assert stats.requests_per_second == (None if correct else 0)
+    assert (stats.violating_count, stats.failed_count, stats.unevaluable_count) == (
+        1,
+        1,
+        1,
+    )
+    assert stats.unavailable_counts == {
+        "ttft": 2,
+        "estimated_tpot": 2,
+        "scheduled_to_completion": 2,
+    }
+    assert "goodput: unavailable" in render_benchmark_report(report)
+
+
+def test_goodput_is_opt_in_and_phase_local() -> None:
+    from themis.reporting import build_model_groups
+
+    benchmark = make_benchmark()
+    assert "goodput" not in build_model_groups(benchmark, [])[0].model_dump()
+    benchmark.objectives = Objectives(request=RequestObjectives(require_correct=True))
+    records = []
+    for mode, concurrency, seconds in [("cold", 1, 0), ("warm", 1, 2), ("cold", 2, 4)]:
+        measurement = make_measurement(
+            "model-a",
+            client_duration_ns=100,
+            prompt_token_count=1,
+            prompt_duration_ns=1,
+            output_token_count=1,
+            output_duration_ns=1,
+            is_correct=True,
+        )
+        record = make_record("model-a", mode=mode, measurement=measurement)
+        measurement.client_concurrency = record.client_concurrency = concurrency
+        record.finished_at += timedelta(seconds=seconds)
+        records.append(record)
+    groups = build_model_groups(benchmark, records)
+    assert {
+        (g.execution_mode, g.client_concurrency): g.goodput.requests_per_second
+        for g in groups
+        if g.model_name == "model-a"
+    } == {("cold", 1): None, ("warm", 1): 0.5, ("cold", 2): 0.25}

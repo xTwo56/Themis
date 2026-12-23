@@ -118,6 +118,13 @@ class ModelMeasurement(StrictModel):
 
     raw_response: dict[str, Any]
 
+    @property
+    def scheduled_to_completion_ns(self) -> int | None:
+        # Delay ends at submission. Worker handoff time is not recorded.
+        if self.scheduling_delay_ns is None:
+            return None
+        return self.scheduling_delay_ns + self.client_duration_ns
+
     @model_validator(mode="after")
     def scheduling_fields_are_consistent(self) -> "ModelMeasurement":
         scheduling_values = (self.scheduled_offset_ns, self.scheduling_delay_ns)
@@ -1154,9 +1161,8 @@ def latency_breakdown(
     issues: list[TimingInconsistency] = []
     for item in measurements:
         request = item.client_duration_ns
-        if item.scheduling_delay_ns is not None:
-            # Delay ends at submission. Worker handoff time is not recorded.
-            scheduled.append(item.scheduling_delay_ns + request)
+        if item.scheduled_to_completion_ns is not None:
+            scheduled.append(item.scheduled_to_completion_ns)
         if item.ttft_ns is not None and item.ttft_ns > request:
             issues.append(
                 TimingInconsistency(

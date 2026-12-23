@@ -7,13 +7,20 @@ from typing import Literal
 from pydantic import Field, field_validator, model_validator
 
 from themis.arrivals import realized_scheduled_rate
-from themis.config import ArrivalDistribution, BenchmarkSpec, ScorerConfig, StrictModel
+from themis.config import (
+    ArrivalDistribution,
+    BenchmarkSpec,
+    RequestObjectives,
+    ScorerConfig,
+    StrictModel,
+)
 from themis.correlation import SegmentCorrelations, correlate_phase
 from themis.diagnostics import (
     SegmentDiagnostics,
     evaluate_diagnostics,
     render_diagnostics,
 )
+from themis.goodput import GoodputStatistics, measure_goodput, render_goodput
 from themis.persistence import (
     RunManifest,
     atomic_write_text,
@@ -88,6 +95,9 @@ class ScoringStatistics(StrictModel):
 
 
 class ModelModeReport(StrictModel):
+    goodput: GoodputStatistics | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     diagnostics: list[SegmentDiagnostics] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
@@ -196,6 +206,7 @@ def _group_report(
     scorer_config: ScorerConfig,
     max_output_tokens: int,
     backend_name: str,
+    requirements: RequestObjectives | None = None,
 ) -> ModelModeReport:
     successful_records = [record for record in records if record.status == "succeeded"]
     measurements = [
@@ -222,21 +233,15 @@ def _group_report(
     segment_records: dict[str, list[TrialRecord]] = defaultdict(list)
     for record in records:
         segment_records[record.execution_segment_id].append(record)
+    segment_spans = [
+        max(record.finished_at for record in segment)
+        - min(record.started_at for record in segment)
+        for segment in segment_records.values()
+    ]
+    # Preserve the existing throughput floor, but never invent time for goodput.
     measured_wall_ns = (
-        sum(
-            max(
-                1,
-                int(
-                    (
-                        max(record.finished_at for record in phase_records)
-                        - min(record.started_at for record in phase_records)
-                    ).total_seconds()
-                    * 1_000_000_000
-                ),
-            )
-            for phase_records in segment_records.values()
-        )
-        if segment_records
+        sum(max(1, int(span.total_seconds() * 1_000_000_000)) for span in segment_spans)
+        if segment_spans
         else None
     )
     achieved_requests_per_second = (
@@ -259,6 +264,11 @@ def _group_report(
         )
         distributions[name] = stats
     return ModelModeReport(
+        goodput=measure_goodput(
+            records, requirements, measured_wall_ns if all(segment_spans) else None
+        )
+        if requirements
+        else None,
         latency_breakdown=latency_breakdown(measurements, distributions, backend_name),
         streaming=streaming_statistics(measurements),
         traffic_periods=traffic_statistics(records)
@@ -429,6 +439,7 @@ def build_model_groups(
                 benchmark.scorer,
                 benchmark.generation.max_output_tokens,
                 benchmark.backend.type,
+                benchmark.objectives.request if benchmark.objectives else None,
             )
         )
         if diagnostics:
@@ -744,6 +755,7 @@ def render_benchmark_report(report: BenchmarkReport) -> str:
                 ),
             ]
         )
+        lines.extend(render_goodput(group.goodput))
         lines.extend(render_latency_breakdown(group))
         lines.extend(render_resource_correlations(group))
         lines.extend(render_diagnostics(group.diagnostics))

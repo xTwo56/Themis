@@ -380,6 +380,39 @@ Incomplete streams contribute failures, not partial timing samples.
   chunks. Otherwise it is null. Chunks can batch tokens, so this is not a
   measurement of individual token arrivals.
 
+### Request-level goodput
+
+Add any combination of these requirements to a benchmark or sweep base file.
+Omit `objectives` to disable goodput.
+
+```yaml
+objectives:
+  request:
+    max_request_latency_ms: 1500
+    max_scheduled_to_completion_ms: 2000
+    max_ttft_ms: 250
+    max_estimated_tpot_ms: 50
+    require_correct: true
+```
+
+Limits are inclusive, finite and positive. Each successful request must meet
+every active requirement. Request latency uses client time. Scheduled latency
+adds that request's scheduling delay and requires scheduled traffic. TTFT and
+estimated time per output token use recorded streaming measurements.
+Correctness uses the scorer's pass flag.
+
+Reports count qualifying, violating, failed and unevaluable requests separately.
+One request can violate multiple requirements. A known violation is decisive
+even when another measurement is missing. Otherwise, missing required evidence
+makes the request unevaluable and the group rate unavailable (JSON `null`).
+
+Goodput divides qualifying requests by measured wall seconds for each candidate,
+model, execution mode and concurrency level. Each execution segment contributes
+the span from first measured start through last finish, including failed requests
+and drain. This excludes warm-up, interruption gaps and reporting. Empty groups
+and groups with a zero-length segment have no rate. Run `themis report` to
+regenerate these statistics offline, including with `--no-diagnostics`.
+
 ### Statistical definitions
 
 For n valid values, the arithmetic mean is Σx/n, sample variance is

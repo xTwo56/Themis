@@ -7,7 +7,13 @@ from pydantic import ValidationError
 
 from themis import workload
 from themis.arrivals import plan_arrivals
-from themis.config import BenchmarkSpec, SweepSpec, load_benchmark, load_sweep
+from themis.config import (
+    BenchmarkSpec,
+    Objectives,
+    SweepSpec,
+    load_benchmark,
+    load_sweep,
+)
 from themis.persistence import RunPersistence
 from themis.planning import ExperimentPlan, plan_sweep, prepare_sweep
 from themis.resources import GpuDeviceSample, ResourceSample
@@ -321,6 +327,9 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
     )
     write_cases(tmp_path)
     sweep = load_sweep(path)
+    sweep.base_benchmark.objectives = Objectives.model_validate(
+        {"request": {"require_correct": True, "max_ttft_ms": 0.000012}}
+    )
     sweep.base_benchmark.resources.enabled = True
     plan, dataset = prepare_sweep(sweep)
     candidates = []
@@ -411,6 +420,8 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
 
     report = generate_stored_sweep_report(tmp_path)
     groups = [g for candidate in report.candidates for g in candidate.groups]
+    assert [g.goodput.requests_per_second for g in groups] == [1, 1, 0.5, 0]
+    assert render_sweep_report(report).count("goodput:") == 4
     assert [g.model_name for g in groups] == ["second", "first"] * 2
     assert all(
         g.client_concurrency == 2 and g.offered_requests_per_second == 3 for g in groups

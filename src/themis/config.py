@@ -244,7 +244,37 @@ class ExecutionConfig(StrictModel):
         return data
 
 
+PositiveMilliseconds = Annotated[FiniteFloat, Field(gt=0)]
+
+
+class RequestObjectives(StrictModel):
+    max_request_latency_ms: PositiveMilliseconds | None = None
+    max_scheduled_to_completion_ms: PositiveMilliseconds | None = None
+    max_ttft_ms: PositiveMilliseconds | None = None
+    max_estimated_tpot_ms: PositiveMilliseconds | None = None
+    require_correct: bool = False
+
+    @model_validator(mode="after")
+    def require_active_objective(self) -> Self:
+        if not self.require_correct and all(
+            value is None
+            for value in (
+                self.max_request_latency_ms,
+                self.max_scheduled_to_completion_ms,
+                self.max_ttft_ms,
+                self.max_estimated_tpot_ms,
+            )
+        ):
+            raise ValueError("configure at least one request requirement")
+        return self
+
+
+class Objectives(StrictModel):
+    request: RequestObjectives
+
+
 class BenchmarkSpec(StrictModel):
+    objectives: Objectives | None = Field(default=None, exclude_if=lambda v: v is None)
     name: str = Field(min_length=1)
     models: list[str] = Field(min_length=2)
     prompt_template: str = Field(min_length=1)

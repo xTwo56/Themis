@@ -7,6 +7,7 @@ from pydantic import Field
 
 from themis.config import BenchmarkDataset, StrictModel
 from themis.diagnostics import render_diagnostics
+from themis.goodput import render_goodput
 from themis.persistence import (
     atomic_write_text,
     load_resource_samples,
@@ -159,6 +160,7 @@ def render_sweep_report(report: SweepReport) -> str:
                     f"    {group.arrival_distribution} arrivals, "
                     f"scheduled RPS={_value(group.realized_scheduled_requests_per_second)}"
                 )
+            lines.extend(render_goodput(group.goodput))
             lines.extend(render_latency_breakdown(group))
             lines.extend(render_resource_correlations(group))
             lines.extend(render_diagnostics(group.diagnostics))

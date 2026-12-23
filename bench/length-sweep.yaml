@@ -1,0 +1,11 @@
+benchmark: synthetic.yaml
+
+parameters:
+  - name: model
+    values: [qwen2.5:0.5b]
+
+  - name: workload.target_input_tokens
+    values: [128, 512]
+
+  - name: generation.max_output_tokens
+    values: [32, 128]

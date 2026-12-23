@@ -1,0 +1,34 @@
+name: synthetic-streaming-v1
+ollama_base_url: http://127.0.0.1:11434
+request_timeout_seconds: 60
+
+models:
+  - qwen2.5:0.5b
+  - llama3.2:1b
+
+prompt_template: |
+  Write a detailed story of at least 150 words inspired
+  by the following text:
+  {input}
+
+generation:
+  temperature: 0
+  max_output_tokens: 128
+  context_length: 4096
+
+execution:
+  warmup_runs: 1
+  repetitions: 2
+  mode: warm
+
+workload:
+  type: synthetic
+  target_input_tokens: 512
+  seed: 42
+  case_count: 3
+
+response_mode: streaming
+
+scorer: classification
+
+scorer: classification
