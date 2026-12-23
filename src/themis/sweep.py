@@ -115,14 +115,14 @@ def run_sweep(
     *,
     diagnostics: bool = True,
 ) -> Path:
-    plan, dataset = prepare_sweep(
-        path if isinstance(path, LoadedSweep) else load_sweep(path)
-    )
+    sweep = path if isinstance(path, LoadedSweep) else load_sweep(path)
+    plan, dataset = prepare_sweep(sweep)
     manifest = SweepManifest(
         schema_version="1.0",
         sweep_id=f"sweep-{generate_run_id()}",
         status="running",
         dataset=dataset,
+        selection=sweep.selection,
         candidates=[
             CandidateRun(**candidate.model_dump(), run_id=generate_run_id())
             for candidate in plan.candidates

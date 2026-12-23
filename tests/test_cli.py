@@ -855,3 +855,38 @@ def test_resume_validates_even_pending_candidates_before_opening_backend(
     )
     assert cli.main(["resume", str(directory)]) == 1
     assert "does not match candidate ID" in capsys.readouterr().err
+
+
+def test_selection_persists_without_changing_requests_or_candidate_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = write_sweep(tmp_path)
+    original = plan_sweep(load_sweep(path))
+    document = yaml.safe_load(path.read_text())
+    document["selection"] = {"constraints": {"max_failure_rate": 0}}
+    path.write_text(yaml.safe_dump(document))
+    client = StubClient()
+    monkeypatch.setattr(cli, "create_ollama_client", lambda _: client)
+    assert cli.main(["run", str(path), "--output", str(tmp_path)]) == 0
+    directory = Path(capsys.readouterr().out.strip())
+    manifest = read_sweep(directory)
+    assert manifest.selection.constraints.max_failure_rate == 0
+    assert [c.candidate_id for c in manifest.candidates] == [
+        c.candidate_id for c in original.candidates
+    ]
+    assert sum(r["method"] == "POST" for r in client.requests) == 5 * len(
+        original.candidates
+    )
+    report = read_sweep_report(directory)
+    assert all(c.feasibility.status == "feasible" for c in report.candidates)
+    monkeypatch.setattr(
+        cli, "_backend_session", lambda _: pytest.fail("backend opened")
+    )
+    path.write_text("invalid: changed")
+    assert cli.main(["report", str(directory)]) == 0
+    assert capsys.readouterr().out.count("Feasibility: feasible") == len(
+        original.candidates
+    )
+    assert read_sweep_report(directory) == report

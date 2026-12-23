@@ -10,6 +10,7 @@ from themis.arrivals import plan_arrivals
 from themis.config import (
     BenchmarkSpec,
     Objectives,
+    SweepSelection,
     SweepSpec,
     load_benchmark,
     load_sweep,
@@ -315,9 +316,8 @@ def test_context_budget_checks_formatted_prompts_and_reused_inputs(
         plan_sweep(sweep)
 
 
-def test_report_keeps_each_candidate_and_phase_statistically_independent(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def measured_sweep(tmp_path: Path) -> SweepManifest:
     path = write_sweep(
         tmp_path,
         [{"name": "temperature", "values": [1, 0]}],
@@ -331,6 +331,7 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
         {"request": {"require_correct": True, "max_ttft_ms": 0.000012}}
     )
     sweep.base_benchmark.resources.enabled = True
+    sweep.base_benchmark.resources.gpu_provider = "auto"
     plan, dataset = prepare_sweep(sweep)
     candidates = []
     start = datetime.now(UTC)
@@ -416,9 +417,16 @@ def test_report_keeps_each_candidate_and_phase_statistically_independent(
         dataset=dataset,
         candidates=candidates,
     )
-    (tmp_path / "sweep.json").write_text(manifest.model_dump_json())
+    return manifest
 
+
+def test_report_keeps_each_candidate_and_phase_statistically_independent(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
     report = generate_stored_sweep_report(tmp_path)
+    assert "feasibility" not in report.model_dump_json()
     groups = [g for candidate in report.candidates for g in candidate.groups]
     assert [g.goodput.requests_per_second for g in groups] == [1, 1, 0.5, 0]
     assert render_sweep_report(report).count("goodput:") == 4
@@ -616,3 +624,185 @@ def test_planner_revalidates_generated_config_with_candidate_context(
         ValueError, match=r"(?s)invalid candidate.*client_concurrency.*2.*cold mode"
     ):
         plan_sweep(sweep)
+
+
+def test_selection_checks_all_models_and_limits_independently(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    constraints = {
+        "max_p95_request_latency_ms": 0.00018,
+        "max_p95_scheduled_to_completion_ms": 0.00018,
+        "max_p95_ttft_ms": 0.000012,
+        "min_successful_rps": 1,
+        "min_goodput_rps": 0.5,
+        "min_pass_rate": 0.5,
+        "max_failure_rate": 0,
+    }
+    measured_sweep.selection = SweepSelection.model_validate(
+        {"constraints": constraints}
+    )
+    (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
+    report = generate_stored_sweep_report(tmp_path, diagnostics=False)
+    feasible, infeasible = [candidate.feasibility for candidate in report.candidates]
+    assert feasible.status == "feasible"
+    assert infeasible.status == "infeasible"
+    assert infeasible.by_model["second"].status == "feasible"
+    checks = infeasible.by_model["first"].checks
+    assert set(checks) == set(constraints)
+    assert checks["min_pass_rate"].status == "passed"
+    assert checks["min_goodput_rps"].observed == 0
+    assert checks["min_goodput_rps"].status == "failed"
+    assert checks["max_p95_ttft_ms"].observed == 0.000024
+    assert checks["max_p95_request_latency_ms"].status == "failed"
+    assert checks["max_p95_scheduled_to_completion_ms"].status == "failed"
+    assert checks["min_successful_rps"].observed == 1
+    assert "Feasibility: infeasible" in render_sweep_report(report)
+    assert SweepReport.model_validate_json(report.model_dump_json()) == report
+
+
+def test_resource_limits_preserve_host_scope_and_missing_observations(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    measured_sweep.selection = SweepSelection.model_validate(
+        {
+            "constraints": {
+                "max_peak_host_ram_mib": 123 / 2**20,
+                "max_peak_device_vram_mib": 1,
+                "min_pass_rate": 1,
+            }
+        }
+    )
+    store = RunPersistence.open(tmp_path / "child-0")
+    store.append_resource(
+        ResourceSample(
+            schema_version="1.0",
+            timestamp=datetime.now(UTC),
+            model_name="second",
+            client_concurrency=2,
+            request_rate_per_second=3.0,
+            system_cpu_percent=25,
+            system_ram_used_bytes=90,
+            process_rss_bytes=20,
+            gpu_devices=[
+                GpuDeviceSample(
+                    device_id=str(i),
+                    name="test",
+                    utilization_percent=0,
+                    vram_used_bytes=used,
+                    vram_total_bytes=2**22,
+                )
+                for i, used in enumerate([2**19, 2**20])
+            ],
+        )
+    )
+    (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
+    report = generate_stored_sweep_report(tmp_path)
+    first, second = [c.feasibility for c in report.candidates]
+    assert first.status == "indeterminate"
+    assert first.by_model["second"].status == "feasible"
+    checks = first.by_model["second"].checks
+    assert checks["max_peak_host_ram_mib"].observed == 123 / 2**20
+    gpu = checks["max_peak_device_vram_mib"]
+    assert (gpu.observed, gpu.unit, gpu.scope, gpu.device_id) == (
+        1,
+        "MiB",
+        "benchmark_host",
+        "1",
+    )
+    for name in ("max_peak_host_ram_mib", "max_peak_device_vram_mib"):
+        missing = first.by_model["first"].checks[name]
+        assert missing.observed is None and missing.status == "unavailable"
+    # A known quality violation remains decisive when host readings are absent.
+    assert second.status == "infeasible"
+    assert "benchmark_host, GPU 1" in render_sweep_report(report)
+
+
+def test_partial_and_pending_candidates_cannot_pass(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    measured_sweep.selection = SweepSelection.model_validate(
+        {"constraints": {"min_pass_rate": 1}}
+    )
+    measured_sweep.status = "running"
+    measured_sweep.candidates[0].status = "running"
+    measured_sweep.candidates[1].status = "pending"
+    measured_sweep.candidates[1].run_id = "pending"
+    (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
+    report = generate_stored_sweep_report(tmp_path)
+    for candidate in report.candidates:
+        result = candidate.feasibility
+        assert result.status == "indeterminate"
+        assert candidate.status in result.incomplete_reason
+        assert result.by_model["first"].checks["min_pass_rate"].observed is None
+
+
+@pytest.mark.parametrize(
+    "constraints",
+    [
+        {},
+        {"min_goodput_rps": 2},
+        {"max_p95_scheduled_to_completion_ms": 500},
+        {"max_peak_host_ram_mib": 1024},
+        {"max_peak_device_vram_mib": 512},
+        {"min_pass_rate": 1.1},
+        {"max_failure_rate": -1},
+        {"min_successful_rps": True},
+        {"max_p95_request_latency_ms": "2s"},
+        {"max_p95_ttft_ms": float("inf")},
+        {"max_peak_host_ram_mb": 128},
+        {"min_successful_rps": 0},
+    ],
+)
+def test_invalid_or_incompatible_selection(tmp_path: Path, constraints: dict) -> None:
+    path = write_sweep(tmp_path, [{"name": "temperature", "values": [0]}])
+    document = yaml.safe_load(path.read_text())
+    document["selection"] = {"constraints": constraints}
+    path.write_text(yaml.safe_dump(document))
+    with pytest.raises(ValidationError):
+        load_sweep(path)
+
+
+def test_selection_checks_swept_rate_and_streaming_compatibility(
+    tmp_path: Path,
+) -> None:
+    path = write_sweep(
+        tmp_path, [{"name": "request_rate_per_second", "values": [2, 4]}]
+    )
+    document = yaml.safe_load(path.read_text())
+    document["selection"] = {
+        "constraints": {
+            "max_p95_scheduled_to_completion_ms": 500,
+            "max_p95_ttft_ms": 120,
+        }
+    }
+    path.write_text(yaml.safe_dump(document))
+    assert load_sweep(path).selection.constraints.max_p95_ttft_ms == 120
+    base = tmp_path / "bench" / "base.yaml"
+    benchmark = yaml.safe_load(base.read_text())
+    benchmark["response_mode"] = "buffered"
+    base.write_text(yaml.safe_dump(benchmark))
+    with pytest.raises(ValidationError, match="require streaming"):
+        load_sweep(path)
+
+
+def test_selection_missing_stream_timing_is_unavailable(
+    tmp_path: Path,
+    measured_sweep: SweepManifest,
+) -> None:
+    measured_sweep.selection = SweepSelection.model_validate(
+        {
+            "constraints": {
+                "max_p95_estimated_tpot_ms": 500,
+            }
+        }
+    )
+    (tmp_path / "sweep.json").write_text(measured_sweep.model_dump_json())
+    report = generate_stored_sweep_report(tmp_path)
+    for candidate in report.candidates:
+        assert candidate.feasibility.status == "indeterminate"
+        for phase in candidate.feasibility.by_model.values():
+            check = phase.checks["max_p95_estimated_tpot_ms"]
+            assert check.observed is None and check.status == "unavailable"

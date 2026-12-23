@@ -5,7 +5,7 @@ from typing import Literal, Self
 
 from pydantic import Field, model_validator
 
-from themis.config import BenchmarkDataset, StrictModel
+from themis.config import BenchmarkDataset, StrictModel, SweepSelection
 from themis.persistence import RunManifest, dataset_fingerprint, load_run_manifest
 from themis.planning import ExperimentCandidate, SweepDatasets, candidate_id
 
@@ -24,6 +24,9 @@ class SweepManifest(StrictModel):
     sweep_id: str
     status: SweepStatus
     dataset: SweepDatasets
+    selection: SweepSelection | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     candidates: list[CandidateRun] = Field(min_length=1)
 
     def dataset_for(self, candidate: CandidateRun) -> BenchmarkDataset:
@@ -49,6 +52,8 @@ class SweepManifest(StrictModel):
                     raise ValueError("synthetic dataset fingerprint mismatch")
         for candidate in self.candidates:
             spec = candidate.benchmark
+            if self.selection:
+                self.selection.constraints.validate_metrics(spec)
             dataset = self.dataset_for(candidate)
             if spec.workload is None:
                 if (

@@ -437,12 +437,54 @@ SweepParameter = Annotated[
 ]
 
 
+class SelectionConstraints(AggregateObjectives):
+    min_successful_rps: FiniteFloat | None = Field(default=None, gt=0)
+    max_peak_host_ram_mib: FiniteFloat | None = Field(default=None, gt=0)
+    max_peak_device_vram_mib: FiniteFloat | None = Field(default=None, gt=0)
+
+    def validate_metrics(
+        self, benchmark: BenchmarkSpec, *, sweeping_rate: bool = False
+    ) -> None:
+        if self.min_goodput_rps is not None and (
+            benchmark.objectives is None or benchmark.objectives.request is None
+        ):
+            raise ValueError("min_goodput_rps requires request objectives")
+        if (
+            self.max_p95_ttft_ms is not None
+            or self.max_p95_estimated_tpot_ms is not None
+        ) and benchmark.response_mode != "streaming":
+            raise ValueError("TTFT and estimated TPOT constraints require streaming")
+        if (
+            self.max_p95_scheduled_to_completion_ms is not None
+            and not sweeping_rate
+            and benchmark.execution.resolved_request_rate_per_second is None
+        ):
+            raise ValueError("scheduled latency constraints require scheduled traffic")
+        if (
+            self.max_peak_host_ram_mib is not None
+            or self.max_peak_device_vram_mib is not None
+        ) and not benchmark.resources.enabled:
+            raise ValueError("memory constraints require enabled resource sampling")
+        if (
+            self.max_peak_device_vram_mib is not None
+            and benchmark.resources.gpu_provider == "none"
+        ):
+            raise ValueError("VRAM constraints require a GPU provider")
+
+
+class SweepSelection(StrictModel):
+    constraints: SelectionConstraints
+
+
 class SweepSpec(StrictModel):
     """Ordered overrides for a benchmark YAML, not an execution plan."""
 
     benchmark: str = Field(pattern=r"\S")
     parameters: list[SweepParameter] = Field(min_length=1)
     max_candidates: PositiveInt = 1_000
+    selection: SweepSelection | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @field_validator("parameters")
     @classmethod
@@ -462,6 +504,13 @@ class LoadedSweep(SweepSpec):
 
     @model_validator(mode="after")
     def execution_is_compatible(self) -> Self:
+        if self.selection:
+            self.selection.constraints.validate_metrics(
+                self.base_benchmark,
+                sweeping_rate=any(
+                    p.name == "request_rate_per_second" for p in self.parameters
+                ),
+            )
         execution = self.base_benchmark.execution
         if execution.client_concurrency_levels is not None:
             raise ValueError("a sweep cannot nest client_concurrency_levels")
@@ -576,6 +625,7 @@ def _resolve_sweep(sweep_path: Path, document: object) -> LoadedSweep:
         benchmark=str(benchmark_path),
         parameters=sweep.parameters,
         max_candidates=sweep.max_candidates,
+        selection=sweep.selection,
         base_benchmark=load_benchmark(benchmark_path),
     )
 

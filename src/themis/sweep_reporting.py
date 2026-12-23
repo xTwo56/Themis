@@ -6,8 +6,13 @@ from typing import Literal
 from pydantic import Field
 
 from themis.capacity import CapacityAnalysis, estimate_capacity
-from themis.config import BenchmarkDataset, StrictModel
+from themis.config import BenchmarkDataset, StrictModel, SweepSelection
 from themis.diagnostics import render_diagnostics
+from themis.feasibility import (
+    CandidateFeasibility,
+    evaluate_feasibility,
+    render_feasibility,
+)
 from themis.goodput import render_goodput
 from themis.persistence import (
     atomic_write_text,
@@ -42,6 +47,9 @@ class SweepCandidateReport(StrictModel):
     target_input_tokens: int | None = Field(default=None, gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
     groups: list[ModelModeReport] = Field(min_length=1)
+    feasibility: CandidateFeasibility | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class SweepReport(StrictModel):
@@ -62,6 +70,7 @@ def _candidate_report(
     candidate: CandidateRun,
     dataset: BenchmarkDataset,
     diagnostics: bool,
+    selection: SweepSelection | None,
 ) -> SweepCandidateReport:
     run = directory / candidate.run_id
     records = []
@@ -98,6 +107,9 @@ def _candidate_report(
         target_input_tokens=workload.target_input_tokens if workload else None,
         max_output_tokens=candidate.benchmark.generation.max_output_tokens,
         groups=groups,
+        feasibility=evaluate_feasibility(candidate, groups, selection.constraints)
+        if selection
+        else None,
     )
 
 
@@ -108,7 +120,11 @@ def generate_stored_sweep_report(
     manifest = load_sweep_manifest(directory)
     candidates = [
         _candidate_report(
-            directory, candidate, manifest.dataset_for(candidate), diagnostics
+            directory,
+            candidate,
+            manifest.dataset_for(candidate),
+            diagnostics,
+            manifest.selection,
         )
         for candidate in manifest.candidates
     ]
@@ -151,6 +167,8 @@ def render_sweep_report(report: SweepReport) -> str:
             f"  input target={candidate.target_input_tokens or 'n/a'}, "
             f"output budget={candidate.max_output_tokens or 'n/a'} tokens"
         )
+        if candidate.feasibility:
+            lines.extend(render_feasibility(candidate.feasibility))
         for group in candidate.groups:
             ttft = group.ttft_ns
             score = group.scoring.mean_score if group.scoring else None

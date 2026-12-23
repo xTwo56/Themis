@@ -121,6 +121,55 @@ manifest and child records, including after an interruption or failure:
 uv run --frozen themis report results/<sweep-id>
 ```
 
+### Configuration feasibility
+
+Add an optional `selection` block to the sweep YAML. This example checks
+request latency, successful throughput, scorer pass rate and failure rate.
+
+```yaml
+selection:
+  constraints:
+    max_p95_request_latency_ms: 1500
+    min_successful_rps: 4
+    min_pass_rate: 0.95
+    max_failure_rate: 0.01
+```
+
+Configure one or more limits. All comparisons include equality. Use finite
+numbers in the units specified by each key. Time, throughput and memory
+limits must be positive. Pass and failure rates range from 0 to 1.
+
+| Constraint | Measurement and prerequisites |
+| --- | --- |
+| `max_p95_request_latency_ms` | Client request duration in milliseconds |
+| `max_p95_scheduled_to_completion_ms` | Scheduling delay plus client duration, requires scheduled traffic |
+| `max_p95_ttft_ms`, `max_p95_estimated_tpot_ms` | Time to first token and estimated time per output token, require streaming |
+| `min_successful_rps` | Successful requests per measured wall second, including drain |
+| `min_goodput_rps` | Qualifying requests per measured wall second, requires `objectives.request` in the base benchmark |
+| `min_pass_rate` | Fraction of successful responses that passed the configured scorer |
+| `max_failure_rate` | Fraction of measured requests that failed |
+| `max_peak_host_ram_mib` | Highest sampled system RAM use on the benchmark host |
+| `max_peak_device_vram_mib` | Largest sampled VRAM use on any one observed GPU on the benchmark host |
+
+Memory checks require `resources.enabled: true`. VRAM also requires a
+`gpu_provider` of `auto`, `nvidia` or `amd`. One MiB is 1,048,576 bytes.
+The report labels these measurements `benchmark_host` and identifies the
+peak GPU. They include other processes running during the phase and cannot
+establish how much memory the model or inference server consumed.
+
+Each completed candidate is **feasible** when every configured check passes
+for every model phase. A known violation makes it **infeasible** even if
+another measurement is unavailable. Otherwise missing evidence makes it
+**indeterminate**. A p95 needs timing data for every successful request.
+Missing GPU readings and unavailable goodput remain null. Pending, running,
+interrupted and failed candidates are indeterminate regardless of partial data.
+
+The sweep stores the constraints in `sweep.json`. Run `themis report
+<sweep-directory>` to regenerate each candidate's `feasibility` and
+`by_model` checks offline, including with `--no-diagnostics`. Only explicit
+selection constraints affect feasibility. Capacity and saturation retain
+their own evidence rules. Selection preserves candidate order and IDs.
+
 ### Offline saturation analysis
 
 Sweep reports compare adjacent loads in increasing order. Sweep

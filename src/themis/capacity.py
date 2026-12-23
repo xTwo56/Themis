@@ -2,19 +2,17 @@
 
 from typing import Literal
 
-from themis.config import AggregateObjectives, StrictModel
+from themis.config import StrictModel
+from themis.objectives import (
+    ObjectiveCheck,
+    Verdict,
+    check_threshold,
+    evaluate_objectives,
+)
 from themis.reporting import ModelModeReport
-from themis.runner import DistributionStatistics, LatencyMetric
 from themis.saturation import LoadAxis, LoadPoint, LoadSeries
 
 MIN_RATE_ATTAINMENT = 0.95
-Verdict = Literal["passed", "failed", "unavailable"]
-
-
-class ObjectiveCheck(StrictModel):
-    threshold: float
-    observed: float | None
-    status: Verdict
 
 
 class CapacityPoint(LoadPoint):
@@ -44,46 +42,6 @@ class CapacityAnalysis(StrictModel):
     ]
 
 
-def _check(
-    observed: float | None, threshold: float, *, minimum: bool
-) -> ObjectiveCheck:
-    status = "unavailable"
-    if observed is not None:
-        passed = observed >= threshold if minimum else observed <= threshold
-        status = "passed" if passed else "failed"
-    return ObjectiveCheck(threshold=threshold, observed=observed, status=status)
-
-
-def evaluate_objectives(
-    group: ModelModeReport, limits: AggregateObjectives
-) -> dict[str, ObjectiveCheck]:
-    """Only compare percentiles covering every successful request."""
-
-    def p95_ms(stats: DistributionStatistics | LatencyMetric | None) -> float | None:
-        if stats is None or stats.sample_count != group.successful_trial_count:
-            return None
-        return stats.p95 / 1_000_000
-
-    latency = group.latency_breakdown
-    metrics = {
-        "max_p95_request_latency_ms": p95_ms(group.client_duration_ns),
-        "max_p95_scheduled_to_completion_ms": p95_ms(
-            latency.scheduled_to_completion_ns if latency else None
-        ),
-        "max_p95_ttft_ms": p95_ms(group.ttft_ns),
-        "max_p95_estimated_tpot_ms": p95_ms(
-            group.streaming.estimated_tpot_ns if group.streaming else None
-        ),
-        "max_failure_rate": group.failure_rate,
-        "min_pass_rate": group.classification.accuracy,
-        "min_goodput_rps": group.goodput.requests_per_second if group.goodput else None,
-    }
-    return {
-        name: _check(metrics[name], threshold, minimum=name.startswith("min_"))
-        for name, threshold in limits.model_dump(exclude_none=True).items()
-    }
-
-
 def _evaluate(
     point: LoadPoint, group: ModelModeReport, curve: LoadSeries
 ) -> CapacityPoint:
@@ -94,7 +52,7 @@ def _evaluate(
         if curve.axis == "request_rate_per_second":
             realized = point.realized_scheduled_requests_per_second
             successful = point.successful_requests_per_second
-            attainment = _check(
+            attainment = check_threshold(
                 successful / realized if realized and successful is not None else None,
                 MIN_RATE_ATTAINMENT,
                 minimum=True,
